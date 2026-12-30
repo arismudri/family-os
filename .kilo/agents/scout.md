@@ -1,7 +1,7 @@
 ---
 description: Read-only targeted source discovery — file/symbol search and short summaries
 mode: subagent
-model: kn/glm-4-7-flash:free
+model: kn/glm-5-3-flash
 variant: low
 steps: 8
 permission:
