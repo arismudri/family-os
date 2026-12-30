@@ -1,0 +1,39 @@
+# Konfigurasi dan rahasia lokal
+.env
+.env.*
+!.env.example
+!.env.*.example
+/picoclaw/config.json
+
+# Keluaran Python dan pengujian
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+.coverage.*
+htmlcov/
+*.egg-info/
+build/
+dist/
+
+# Basis data SQLite lokal dan file pendamping
+*.sqlite
+*.sqlite-*
+*.sqlite3
+*.sqlite3-*
+*.db
+*.db-wal
+*.db-shm
+*.db-journal
+
+# Data operasional lokal
+/logs/
+/backups/
+/receipts/
+*.log
+
+# Status lokal Kilo
+/.kilo/agent-manager.json
