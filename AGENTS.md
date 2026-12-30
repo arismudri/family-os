@@ -1,9 +1,8 @@
 # FamilyOS — Instruksi Agent
 
 Dokumen bisnis terikat: `FAMILYOS_PLAN.md` (source of truth produk, Bahasa
-Indonesia untuk pesan user-facing). File ini hanya berisi kebijakan harness
-multi-agent Kilo; aturan persona komunikasi global tetap berlaku dan tidak
-didduplikasi di sini.
+Indonesia untuk pesan user-facing). Ikuti bagian harness untuk klien yang
+sedang dipakai. Aturan persona komunikasi global tetap berlaku.
 
 ## Harness multi-agent (native Kilo, tanpa orchestrator eksternal)
 
@@ -74,3 +73,36 @@ hemat biaya tanpa data usage terukur.
   scope/biaya meluas material.
 - `steps` adalah safeguard tidak langsung, bukan batas token/USD keras.
   Test inference berbayar perlu persetujuan user dulu.
+
+## Harness multi-agent Codex native
+
+Bagian ini berlaku untuk Codex. Lead adalah sesi utama dan mengikuti
+pilihan model serta batas yang ditetapkan user. Subagent hanya mengerjakan
+tugas yang diterima dan tidak mendelegasikan lagi.
+
+- Tugas sederhana dikerjakan lead sendiri, kecuali user meminta delegasi.
+  Untuk tugas menengah, gunakan paling banyak satu worker implementasi bila
+  berguna. Tambahkan QA atau review independen sesuai risiko.
+- Untuk tugas kompleks, gunakan satu spesialis Astra (`architect` atau
+  `complex_investigator`) bila ada pertanyaan terbatas tentang kontrak
+  lintas modul, arsitektur, migrasi berisiko, concurrency, keamanan, atau
+  kegagalan yang berulang setelah investigasi terarah. Tunggu hasilnya
+  sebelum memulai pekerjaan yang bergantung pada keputusan itu.
+- Delegasikan pekerjaan independen ke `backend` atau `frontend` sesuai
+  kebutuhan. Maksimal dua thread subagent terbuka. Kumpulkan hasil dan
+  tutup thread selesai sebelum membuka thread baru. Beri setiap worker
+  objektif, path relevan, kontrak, dependensi, batas file, dan acceptance
+  checks. Hindari penulisan serentak pada file yang sama.
+- Gunakan `qa` atau `reviewer` untuk verifikasi independen sesuai risiko.
+  Lead mengintegrasikan hasil, memeriksa diff, dan menjalankan ulang
+  pemeriksaan yang terdampak. Setelah dua ronde perbaikan otomatis, bahas
+  hambatan dengan user sebelum memperluas pekerjaan.
+- Gunakan agent dan reasoning yang memadai untuk tugas. Cari berdasarkan
+  simbol atau path, teruskan temuan relevan ke worker, dan hindari
+  transcript penuh, log besar, serta discovery berulang. Jalankan tes
+  terarah saat implementasi dan pemeriksaan integrasi yang diperlukan
+  sebelum selesai. Laporkan path, perintah, hasil nyata, dan hambatan.
+- Hormati perubahan lokal. Perlu izin eksplisit untuk commit, push, deploy,
+  akses data produksi, atau perubahan pengamanan. Minta persetujuan sebelum
+  perluasan scope yang material atau eksekusi yang menambah biaya secara
+  material, termasuk smoke test dengan inference berbayar.
