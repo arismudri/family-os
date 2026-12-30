@@ -32,7 +32,7 @@
 | Finance structure | **C:** Personal husband wallet, personal wife wallet, and shared household account; support combined reports |
 | Receipt granularity | **B:** Store all recognized line items (name, quantity, unit, unit price, line total) and receipt-level amounts |
 | Confirmation policy | **B:** Every new transaction requires explicit user confirmation before becoming final |
-| AI provider | Prefer existing **SumoPod pay-as-you-go** account (user has ~$3 deposit and used it with Kilo Code); verify models and image support |
+| AI provider | **Kenari** for the local Phase 0 test. Keep provider selection configurable. SumoPod remains an evaluated alternative. |
 | Telegram UX | **C:** Shared household group and private DMs with the same bot |
 | Cost scope | **A:** VPS <= Rp70,000/month; AI API and optional backups are separate costs |
 | Development style | **C:** Technical spec + roadmap, then incremental implementation using Codex |
@@ -53,7 +53,7 @@ Telegram: household group + individual DMs
                     v
       PicoClaw (Telegram connector + agent)
                     |                     \
-                    | MCP tool calls       \ external AI API (SumoPod candidate)
+                    | MCP tool calls       \ external AI API (Kenari for local testing)
                     v
         FamilyOS Finance MCP adapter
                     |
@@ -91,6 +91,7 @@ LLM-provided `user_id`, `chat_id`, or wallet owner is **not authentication**. Re
 
 ## 4. AI provider compatibility and image strategy
 
+- The owner confirmed that the live local text test uses Kenari. Record the configured model ID, verify account usage and pricing, and verify the image route independently.
 - SumoPod official documentation describes an OpenAI-compatible API endpoint: `https://ai.sumopod.com/v1`; use an environment variable for base URL (`AI_BASE_URL`) and key (`AI_API_KEY`). Verify the exact model ID in the account's Models tab before configuring PicoClaw.
 - **Critical:** SumoPod's current compatibility documentation states available models generate **text only**; do NOT assume SumoPod supports vision/image input. Verify in the actual account/API. Do not silently send a receipt image to a text-only endpoint.
 - Provide independent `VISION_PROVIDER`, `VISION_BASE_URL`, `VISION_MODEL`, `VISION_API_KEY` configuration so a vision-capable model can be used if needed; do not hardcode any vendor as the only possible option.
@@ -257,11 +258,11 @@ Keep the initial app **one Python package/service**, with domain boundaries insi
 
 - [ ] Record exact PicoClaw version and official release/source used (`picoclaw version`), current Telegram/skills/MCP config shape.
 - [ ] Verify MCP connection via `picoclaw mcp list`, `picoclaw mcp test` (commands dependent on release).
-- [ ] Verify reliable actor/chat provenance for state-changing tool calls. If not possible, design and test secure adapter first.
+- [x] Probe the native PicoClaw MCP path for reliable actor/chat provenance. [The probe found a gap and recorded the adapter boundary](docs/DECISIONS.md#milestone-3--adapter-identitas-dan-konfirmasi). Local Python/SQLite work with fixtures can proceed.
 - [ ] Verify Telegram group + DM behavior, identity, media passing, and confirmation channel mechanics.
-- [ ] Verify SumoPod API key works with supported **text** model and determine supported model IDs/pricing.
-- [ ] Independently check available image/vision provider and API route; do not assume SumoPod vision.
-- [ ] Verify chosen VPS price/renewal and storage; don't purchase automatically.
+- [ ] Verify the configured provider's key works with its selected **text** model and record the model ID and pricing (Kenari for the local test).
+- [ ] Independently check the active image/vision provider and API route with representative synthetic input.
+- [ ] Record the VPS shortlist and target specs. Verify the selected plan's pricing, renewal, and storage before purchase or deployment in Milestone 5.
 
 **Deliverable:** `docs/DECISIONS.md`, tested integration spike(s), no fake assertions of production readiness.
 
@@ -280,7 +281,8 @@ Keep the initial app **one Python package/service**, with domain boundaries insi
 - [ ] Unit and integration tests for duplicate replay, simultaneous confirm, unauthorized actors.
 
 #### Milestone 3: Safe PicoClaw integration
-- [ ] Verified MCP (or approved tool adapter) with trusted actor/chat context and health-check.
+- [ ] Build and test the trusted actor/chat adapter for MCP. Before enabling state-changing tools, verify that the correct actor and chat can confirm and that missing context, a different actor or chat, expired tokens, and replay are rejected.
+- [ ] Verify the MCP or tool adapter health check.
 - [ ] `family-finance` PicoClaw skill with no fabricated finances, explicit confirm flow.
 - [ ] Shared group and private DM smoke tests with mock users; no leakage between chat scopes.
 - [ ] Text flow from Telegram through PicoClaw into pending/confirmed SQLite transaction.
@@ -295,6 +297,7 @@ Keep the initial app **one Python package/service**, with domain boundaries insi
 #### Milestone 5: Corrections, backup and operational readiness
 - [ ] Authorized correction flow, revision history, replay defense.
 - [ ] Offsite encrypted backup, retention, restore drill, alerting and basic log rotation.
+- [ ] Verify the selected VPS configuration, initial and renewal totals against the monthly cap, tax, bandwidth, backups, and support. Obtain explicit approval before purchase or deployment.
 - [ ] Compose or systemd deployment validated on Ubuntu; no open public finance port.
 - [ ] `README.md`, `.env.example`, `docs/RUNBOOK.md`, smoke tests.
 
