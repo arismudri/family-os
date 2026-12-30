@@ -1,0 +1,10 @@
+# Keep agent context lean: skip generated/dependency noise.
+# Source files needed for correctness must NOT be listed here.
+node_modules/
+.git/
+dist/
+build/
+.next/
+__pycache__/
+.venv/
+*.log

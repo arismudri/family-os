@@ -1,0 +1,38 @@
+{
+  "$schema": "https://app.kilo.ai/config.json",
+  // Pilot harness: output truncation only. Full diagnostics are preserved by
+  // Kilo on disk (tool-output); ask the agent for targeted re-reads instead
+  // of raising these caps globally. See docs/KILO_HARNESS_GUIDE.md.
+  "tool_output": {
+    "max_lines": 300,
+    "max_bytes": 10240
+  },
+  // Project-only Kenari catalog extensions. This merges with the global
+  // provider.kn entry (baseURL + auth stay in global config; no secret is
+  // copied here). Only the two new models the harness pins are registered;
+  // the four existing kn models remain registered globally.
+  "provider": {
+    "kn": {
+      "models": {
+        "glm-5-3-flash": {
+          "name": "GLM-5.3-Flash",
+          "tool_call": true,
+          "reasoning": true,
+          "limit": {
+            "context": 1000000,
+            "output": 128000
+          }
+        },
+        "glm-4-7-flash:free": {
+          "name": "GLM-4.7-Flash (Free)",
+          "tool_call": true,
+          "reasoning": true,
+          "limit": {
+            "context": 200000,
+            "output": 131072
+          }
+        }
+      }
+    }
+  }
+}
