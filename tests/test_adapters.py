@@ -13,7 +13,7 @@ from familyos.db import Database
 from familyos.finance import Finance
 from familyos.providers import JSONProvider, ProviderError
 from familyos.receipts import extract_receipt
-from familyos.telegram import Telegram
+from familyos.telegram import Telegram, expand_uuid
 
 PNG = base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jR1sAAAAASUVORK5CYII=")
 DATA = {"type": "EXPENSE", "wallet": "HOUSEHOLD_SHARED", "category": "FOOD", "amount": 78000}
@@ -154,6 +154,29 @@ class TelegramTests(unittest.TestCase):
         self.assertTrue(result["correlation_id"])
         return result
 
+    def test_wallet_command_formats_visible_wallets_and_access(self):
+        chat = -100123
+        with self.db.connect(write=True) as connection:
+            connection.execute("""
+                UPDATE wallet_permissions SET can_record = 0
+                WHERE wallet_id = (SELECT id FROM wallets WHERE code = 'HOUSEHOLD_SHARED')
+            """)
+        result = self.respond(event(chat=chat, text="/dompet"))
+        self.assertEqual(result["user_message"], "👛 Dompet di chat ini\n\n"
+                         "• Kas bersama (hanya lihat)\n\n"
+                         "Contoh lihat laporan: /bulanini Kas bersama")
+        report = self.respond(event(2, chat=chat, text="/bulanini Kas bersama"))
+        self.assertTrue(report["ok"], report)
+        private = self.respond(event(3, text="/dompet"))
+        self.assertIn("• Dompet suami\n", private["user_message"])
+
+    def test_category_command_groups_display_labels_by_kind(self):
+        result = self.respond(event(text="/kategori"))
+        expense, income = result["user_message"].split("\n\nPemasukan\n")
+        self.assertIn("\n\nPengeluaran\n", expense)
+        self.assertIn("\n• Makan dan minum", expense)
+        self.assertEqual(income.splitlines(), ["• Pemasukan lainnya", "• Gaji"])
+
     def test_edit_and_correct_through_prompt_and_history_buttons(self):
         chat = -100123
         prepared = self.respond(event(1, chat=chat, text="jajan keluarga 15k"))
@@ -164,7 +187,10 @@ class TelegramTests(unittest.TestCase):
         self.assertEqual([button["text"] for button in (amount, category, note)], ["Nominal", "Kategori", "Catatan"])
         prompt = self.respond(event(3, chat=chat, callback_data=amount["callback_data"]))
         self.assertTrue(prompt["data"]["force_reply"])
-        reply = {"text": "18rb", "reply_to_bot_text": prompt["user_message"]}
+        reference = prompt["data"]["edit_reference"]
+        self.assertNotIn(reference, prompt["user_message"])
+        self.assertTrue(self.respond(event(100, chat=chat, bind_edit_prompt=reference))["ok"])
+        reply = {"text": "18rb", "reply_to_bot_text": prompt["user_message"], "reply_to_bot_message_id": 100}
         self.assertFalse(self.respond(event(4, actor=222, chat=chat, **reply))["ok"])
         self.assertFalse(self.respond(event(4, **reply))["ok"])
         invalid = self.respond(event(4, chat=chat, **(reply | {"text": "salah"})))
@@ -182,10 +208,14 @@ class TelegramTests(unittest.TestCase):
         self.assertNotIn("inline_keyboard", visible["data"])
         recent = self.respond(event(9, chat=chat, text="/terakhir"))
         [[correct]] = recent["data"]["inline_keyboard"]
+        self.assertEqual(correct["text"], "Koreksi transaksi 1")
+        self.assertNotIn(expand_uuid(correct["callback_data"].split(":")[1]), recent["user_message"])
         correction = self.respond(event(10, chat=chat, callback_data=correct["callback_data"]))
         field = next(button for button in correction["data"]["inline_keyboard"][0] if button["text"] == "Kategori")
         prompt = self.respond(event(11, chat=chat, callback_data=field["callback_data"]))
-        revised = self.respond(event(12, chat=chat, reply_to_bot_text=prompt["user_message"], text="Transportasi"))
+        self.assertTrue(self.respond(event(101, chat=chat, bind_edit_prompt=prompt["data"]["edit_reference"]))["ok"])
+        revised = self.respond(event(12, chat=chat, reply_to_bot_text=prompt["user_message"],
+                                     reply_to_bot_message_id=101, text="Transportasi"))
         self.assertIn("Kategori: Transportasi", revised["user_message"])
         with self.db.connect() as connection:
             self.assertEqual(connection.execute("SELECT category_code FROM transactions WHERE status='CONFIRMED'")
@@ -195,14 +225,29 @@ class TelegramTests(unittest.TestCase):
         self.text.extract.assert_not_called()
         self.vision.extract.assert_not_called()
 
+    def test_report_and_transaction_show_labels_instead_of_payloads(self):
+        self.text.extract.return_value = {
+            "intent": "report", "wallet_scope": "HOUSEHOLD_SHARED", "category": "FOOD",
+        }
+        report = self.respond(event(text="laporan makan"))
+        self.assertIn("Dompet: Kas bersama", report["user_message"])
+        self.assertIn("Kategori: Makan dan minum", report["user_message"])
+        self.assertIn("1 Desember 2026", report["user_message"])
+        self.assertNotIn("HOUSEHOLD_SHARED", report["user_message"])
+        self.assertNotIn("FOOD", report["user_message"])
+
+        self.text.extract.return_value = {"intent": "prepare", "data": DATA | {"note": '{"data": [42]}'}}
+        pending = self.respond(event(2, text="beras"))
+        self.assertIn("Catatan: Isi terstruktur disembunyikan", pending["user_message"])
+        self.assertNotIn('{"data":', pending["user_message"])
+
     def test_cancel_command_takes_precedence_when_replying_to_edit_prompt(self):
         prepared = self.respond(event(text="jajan keluarga 15k"))
         edit = prepared["data"]["inline_keyboard"][0][2]
         menu = self.respond(event(2, callback_data=edit["callback_data"]))
         note = menu["data"]["inline_keyboard"][0][2]
         prompt = self.respond(event(3, callback_data=note["callback_data"]))
-        pending_id = next(line.removeprefix("ID pending: ") for line in prepared["user_message"].splitlines()
-                          if line.startswith("ID pending: "))
+        pending_id = expand_uuid(prepared["data"]["cancel_callback_data"].split(":")[1])
         reply = self.respond(event(4, text=f"/batal {pending_id}", reply_to_bot_text=prompt["user_message"]))
         self.assertIn("dibatalkan", reply["user_message"])
         with self.db.connect() as connection:
@@ -210,6 +255,7 @@ class TelegramTests(unittest.TestCase):
 
     def test_record_button_and_manual_command_prompt_for_details_or_receipt(self):
         help_response = self.respond(event(text="/help"))
+        self.assertNotIn("JSON", help_response["user_message"])
         [[record]] = help_response["data"]["inline_keyboard"]
         self.assertEqual(record["text"], "Catat")
         response = self.respond(event(2, callback_data=record["callback_data"]))
@@ -240,8 +286,8 @@ class TelegramTests(unittest.TestCase):
         prepared = self.respond(request)
         reply = prepared["user_message"]
         self.assertIn("Total struk berbeda", reply)
-        identifier = next(line.removeprefix("ID pending: ") for line in reply.splitlines()
-                          if line.startswith("ID pending: "))
+        self.assertNotIn("ID pending", reply)
+        identifier = expand_uuid(prepared["data"]["cancel_callback_data"].split(":")[1])
         replacement = self.respond(event(2, text=f'/edit {identifier} {{"amount":78000}}'))
         self.assertTrue(replacement["ok"], replacement)
         self.assertNotIn("Total struk berbeda", replacement["user_message"])
@@ -437,8 +483,7 @@ class TelegramTests(unittest.TestCase):
         self.assertEqual(self.respond(event(5, callback_data=confirm))["error_code"], "NOT_PENDING")
 
         prepared = self.respond(event(6, text="belanja keluarga 17k"))
-        pending_id = next(line.removeprefix("ID pending: ") for line in prepared["user_message"].splitlines()
-                          if line.startswith("ID pending: "))
+        pending_id = expand_uuid(prepared["data"]["cancel_callback_data"].split(":")[1])
         self.assertTrue(self.respond(event(7, text=f"/batal {pending_id}"))["ok"])
         with self.db.connect() as connection:
             self.assertEqual(connection.execute("SELECT status, COUNT(*) FROM transactions GROUP BY status")
@@ -448,7 +493,7 @@ class TelegramTests(unittest.TestCase):
         self.text.extract.assert_not_called()
         self.vision.extract.assert_not_called()
 
-    def test_vision_http_failure_shows_status_without_provider_details(self):
+    def test_vision_http_failure_uses_friendly_message(self):
         self.telegram.vision_provider = JSONProvider("https://test.invalid/v1", "mock", "test-key")
         image = base64.b64encode(PNG).decode()
         for status in (400, 429, 503):
@@ -457,7 +502,8 @@ class TelegramTests(unittest.TestCase):
                 opener.return_value.open.side_effect = error
                 reply = self.respond(event(photo=True, image=image))
                 self.assertFalse(reply["ok"])
-                self.assertIn(f"HTTP {status}", reply["user_message"])
+                self.assertNotIn(f"HTTP {status}", reply["user_message"])
+                self.assertIn("coba", reply["user_message"].casefold())
                 self.assertNotIn("private detail", reply["user_message"])
                 self.assertNotIn("test-key", reply["user_message"])
         self.text.extract.assert_not_called()
@@ -469,8 +515,7 @@ class TelegramTests(unittest.TestCase):
         prepared = self.respond(request)
         button = prepared["data"]["callback_data"]
         self.assertEqual(self.respond(request)["data"]["callback_data"], button)
-        identifier = next(line.removeprefix("ID pending: ") for line in prepared["user_message"].splitlines()
-                          if line.startswith("ID pending: "))
+        identifier = expand_uuid(prepared["data"]["cancel_callback_data"].split(":")[1])
         token = button.rsplit(":", 1)[-1]
         self.assertTrue(self.respond(event(2, text=f"/konfirmasi {identifier} {token}"))["ok"])
         self.assertEqual(self.respond(request)["error_code"], "SOURCE_ALREADY_PROCESSED")

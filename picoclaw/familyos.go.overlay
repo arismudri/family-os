@@ -4,7 +4,6 @@ package telegram
 import (
 	"bytes"
 	"context"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"io"
@@ -15,6 +14,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/mymmrac/telego"
@@ -26,15 +26,17 @@ import (
 const familyOSImageLimit = 4 * 1024 * 1024
 
 type familyOSEvent struct {
-	ActorID        int64  `json:"actor_id"`
-	ChatID         int64  `json:"chat_id"`
-	ChatType       string `json:"chat_type"`
-	MessageID      int    `json:"message_id"`
-	Text           string `json:"text"`
-	ReplyToBotText string `json:"reply_to_bot_text,omitempty"`
-	Photo          bool   `json:"photo"`
-	Image          []byte `json:"image,omitempty"`
-	Callback       string `json:"callback_data,omitempty"`
+	ActorID             int64  `json:"actor_id"`
+	ChatID              int64  `json:"chat_id"`
+	ChatType            string `json:"chat_type"`
+	MessageID           int    `json:"message_id"`
+	Text                string `json:"text"`
+	ReplyToBotText      string `json:"reply_to_bot_text,omitempty"`
+	ReplyToBotMessageID int    `json:"reply_to_bot_message_id,omitempty"`
+	BindEditPrompt      string `json:"bind_edit_prompt,omitempty"`
+	Photo               bool   `json:"photo"`
+	Image               []byte `json:"image,omitempty"`
+	Callback            string `json:"callback_data,omitempty"`
 }
 
 type familyOSReply struct {
@@ -47,21 +49,25 @@ type familyOSReply struct {
 		WalletButtons  []telego.InlineKeyboardButton   `json:"wallet_buttons"`
 		InlineKeyboard [][]telego.InlineKeyboardButton `json:"inline_keyboard"`
 		ForceReply     bool                            `json:"force_reply"`
+		EditReference  string                          `json:"edit_reference"`
 	} `json:"data"`
 }
 
 var familyOSSlots = make(chan struct{}, 4)
 
+// A reply can arrive before SendMessage returns the prompt's Telegram ID.
+var familyOSEditPromptDelivery sync.Mutex
+
 var familyOSCommands = []commands.Definition{
 	{Name: "help", Description: "Lihat cara mencatat transaksi"},
-	{Name: "catat", Description: "Siapkan transaksi secara manual"},
+	{Name: "catat", Description: "Lihat cara mencatat transaksi atau mengirim struk"},
 	{Name: "dompet", Description: "Lihat dompet yang tersedia"},
 	{Name: "kategori", Description: "Lihat kategori"},
 	{Name: "bulanini", Description: "Lihat laporan bulan ini"},
 	{Name: "terakhir", Description: "Lihat transaksi terakhir"},
-	{Name: "edit", Description: "Ubah transaksi pending"},
+	{Name: "edit", Description: "Cara mengubah transaksi sebelum konfirmasi"},
 	{Name: "ubah", Description: "Ajukan revisi transaksi tercatat"},
-	{Name: "batal", Description: "Batalkan transaksi pending"},
+	{Name: "batal", Description: "Cara membatalkan transaksi sebelum konfirmasi"},
 }
 
 func (c *TelegramChannel) registerFamilyOSCommands(ctx context.Context, defs []commands.Definition) error {
@@ -94,11 +100,13 @@ func (c *TelegramChannel) handleFamilyOS(ctx context.Context, message *telego.Me
 		return nil
 	}
 	var replyToBotText string
+	var replyToBotMessageID int
 	if reply := message.ReplyToMessage; reply != nil && reply.From != nil &&
 		reply.From.IsBot && reply.From.ID != 0 && reply.From.ID == c.bot.ID() {
 		replyToBotText = reply.Text
+		replyToBotMessageID = reply.MessageID
 	}
-	editReply := !photo && familyOSIsEditPrompt(replyToBotText)
+	editReply := !photo && strings.HasPrefix(replyToBotText, "Balas pesan ini")
 	if message.Chat.Type != "private" && !editReply && !c.isBotMentioned(message) {
 		return nil
 	}
@@ -121,6 +129,11 @@ func (c *TelegramChannel) handleFamilyOS(ctx context.Context, message *telego.Me
 	event := familyOSEvent{
 		ActorID: user.ID, ChatID: message.Chat.ID, ChatType: message.Chat.Type,
 		MessageID: message.MessageID, Text: text, ReplyToBotText: replyToBotText, Photo: photo,
+		ReplyToBotMessageID: replyToBotMessageID,
+	}
+	if editReply {
+		familyOSEditPromptDelivery.Lock()
+		familyOSEditPromptDelivery.Unlock()
 	}
 	reply, ok := invokeFamilyOS(ctx, event)
 	if ok && reply.Data.NeedImage && photo {
@@ -141,19 +154,6 @@ func (c *TelegramChannel) handleFamilyOS(ctx context.Context, message *telego.Me
 	}
 	c.sendFamilyOSReply(ctx, message.Chat, reply)
 	return nil
-}
-
-func familyOSIsEditPrompt(text string) bool {
-	if !strings.HasPrefix(text, "Balas pesan ini") {
-		return false
-	}
-	lastLine := text[strings.LastIndexByte(text, '\n')+1:]
-	code, ok := strings.CutPrefix(lastLine, "Kode balasan: ")
-	if !ok || len(code) != 32 {
-		return false
-	}
-	_, err := hex.DecodeString(code)
-	return err == nil
 }
 
 func (c *TelegramChannel) familyOSMessageText(message *telego.Message, text string) (string, bool) {
@@ -244,7 +244,24 @@ func (c *TelegramChannel) handleFamilyOSCallback(ctx context.Context, query tele
 	default:
 		answer("", false)
 	}
-	if c.sendFamilyOSReply(ctx, message.Chat, reply) && removeKeyboard {
+	if reply.Data.EditReference != "" {
+		familyOSEditPromptDelivery.Lock()
+		defer familyOSEditPromptDelivery.Unlock()
+	}
+	sentID := c.sendFamilyOSReply(ctx, message.Chat, reply)
+	if sentID != 0 && reply.Data.EditReference != "" {
+		bound, ok := invokeFamilyOS(ctx, familyOSEvent{
+			ActorID: query.From.ID, ChatID: message.Chat.ID, ChatType: message.Chat.Type,
+			MessageID: sentID, BindEditPrompt: reply.Data.EditReference,
+		})
+		if !ok || !bound.OK {
+			log.Print("familyos: edit prompt mapping failed")
+			c.sendFamilyOSReply(ctx, message.Chat, familyOSReply{
+				Message: "Balasan untuk perubahan ini belum bisa diterima. Ketuk kembali pilihan yang ingin diubah.",
+			})
+		}
+	}
+	if sentID != 0 && removeKeyboard {
 		// Keep the keyboard available for retry if sending the next reply fails.
 		_, err := c.bot.EditMessageReplyMarkup(ctx, &telego.EditMessageReplyMarkupParams{
 			ChatID: telego.ChatID{ID: message.Chat.ID}, MessageID: message.MessageID,
@@ -256,12 +273,13 @@ func (c *TelegramChannel) handleFamilyOSCallback(ctx context.Context, query tele
 	return nil
 }
 
-func (c *TelegramChannel) sendFamilyOSReply(ctx context.Context, chat telego.Chat, reply familyOSReply) bool {
+func (c *TelegramChannel) sendFamilyOSReply(ctx context.Context, chat telego.Chat, reply familyOSReply) int {
 	keyboard := reply.Data.InlineKeyboard
 	if len(keyboard) == 0 {
 		keyboard = familyOSLegacyKeyboard(reply)
 	}
 	parts := familyOSParts(reply.Message)
+	var messageID int
 	for i, part := range parts {
 		params := &telego.SendMessageParams{
 			ChatID: telego.ChatID{ID: chat.ID}, Text: part,
@@ -274,12 +292,14 @@ func (c *TelegramChannel) sendFamilyOSReply(ctx context.Context, chat telego.Cha
 				params.ReplyMarkup = &telego.InlineKeyboardMarkup{InlineKeyboard: keyboard}
 			}
 		}
-		if _, err := c.bot.SendMessage(ctx, params); err != nil {
+		sent, err := c.bot.SendMessage(ctx, params)
+		if err != nil {
 			log.Print("familyos: Telegram reply failed")
-			return false
+			return 0
 		}
+		messageID = sent.MessageID
 	}
-	return true
+	return messageID
 }
 
 func familyOSLegacyKeyboard(reply familyOSReply) [][]telego.InlineKeyboardButton {

@@ -78,7 +78,7 @@ class FinanceTests(unittest.TestCase):
         with self.db.connect() as connection:
             self.assertEqual(connection.execute("PRAGMA foreign_keys").fetchone()[0], 1)
             self.assertEqual(connection.execute("PRAGMA integrity_check").fetchone()[0], "ok")
-            self.assertEqual(connection.execute("SELECT COUNT(*) FROM schema_migrations").fetchone()[0], 3)
+            self.assertEqual(connection.execute("SELECT COUNT(*) FROM schema_migrations").fetchone()[0], 4)
             self.assertEqual(connection.execute("SELECT COUNT(*) FROM wallets").fetchone()[0], 3)
             self.assertEqual(connection.execute("SELECT COUNT(*) FROM users").fetchone()[0], 2)
         self.assertEqual(self.path.stat().st_mode & 0o777, 0o600)

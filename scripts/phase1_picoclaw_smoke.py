@@ -24,6 +24,14 @@ TRANSACTION = {"type": "EXPENSE", "wallet": "HOUSEHOLD_SHARED", "category": "FOO
 class FinanceMock(MockHandler):
     def do_POST(self):
         method = self.path.rsplit("/", 1)[-1]
+        if method == "sendMessage":
+            data = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            message_id = next(self.server.message_ids)
+            result = {"message_id": message_id, "date": 1,
+                      "chat": {"id": data["chat_id"], "type": "private"}}
+            self.send({"ok": True, "result": result})
+            self.server.replies.put(data | {"message_id": message_id})
+            return
         if method in {"answerCallbackQuery", "editMessageReplyMarkup"}:
             data = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
             if method == "answerCallbackQuery":
@@ -142,7 +150,8 @@ def run(binary, root, server):
             assert server.replies.empty() and server.edits.empty()
 
     def reply_to_prompt(number, actor, prompt, value, *, group_chat=False):
-        original = {"message_id": 100, "date": 1, "from": BOT, "text": prompt["text"],
+        assert "Kode balasan" not in prompt["text"]
+        original = {"message_id": prompt["message_id"], "date": 1, "from": BOT, "text": prompt["text"],
                     "chat": GROUP if group_chat else {"id": actor, "type": "private"}}
         return message(number, actor, value, group_chat, reply_to_message=original)
 
@@ -195,7 +204,8 @@ def run(binary, root, server):
             assert_quiet(message(14, 111, confirm, forward_origin={
                 "type": "hidden_user", "date": 1, "sender_user_name": "Uji",
             }))
-            help_reply = exchange(message(30, 111, "/help"), 111, "Misalnya")
+            help_reply = exchange(message(30, 111, "/help"), 111, "Cara pakai FamilyOS")
+            assert "JSON" not in help_reply["text"]
             [[catat]] = help_reply["reply_markup"]["inline_keyboard"]
             assert catat["text"] == "Catat"
             click(31, 111, husband, catat["callback_data"], success=True, action="record")
@@ -247,6 +257,12 @@ def run(binary, root, server):
             correction_confirm = button(corrected)
             click(40, 222, GROUP, correction_confirm, success=True)
             exchange(group(41, 222, "/terakhir"), group_id, "Rp80.000")
+            wallets = exchange(group(42, 222, "/dompet"), group_id, "• Kas bersama")
+            assert "HOUSEHOLD_SHARED" not in wallets["text"]
+            categories = exchange(group(43, 222, "/kategori"), group_id, "• Makan dan minum")
+            assert "FOOD" not in categories["text"]
+            report = exchange(group(44, 222, "/bulanini Kas bersama"), group_id, "Dompet: Kas bersama")
+            assert "HOUSEHOLD_SHARED" not in report["text"]
             assert server.media.is_set()
             status = Path(f"/proc/{child.pid}/status").read_text()
             rss = next(line.split(":", 1)[1].strip() for line in status.splitlines() if line.startswith("VmHWM:"))
@@ -285,6 +301,7 @@ def main():
     binary = str(Path(sys.argv[1]).resolve())
     with tempfile.TemporaryDirectory(prefix="familyos-phase1-") as directory:
         with ThreadingHTTPServer(("127.0.0.1", 0), FinanceMock) as server:
+            server.message_ids = count(100)
             server.updates, server.chats, server.replies = queue.Queue(), queue.Queue(), queue.Queue()
             server.answers, server.edits = queue.Queue(), queue.Queue()
             server.poll, server.media = threading.Event(), threading.Event()

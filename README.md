@@ -48,13 +48,13 @@ poller per token bot. Hentikan gateway dengan `Ctrl+C`.
   setelah pengirimnya mengetuk tombol di chat asal. Jika dompet pengeluaran
   belum jelas atau tidak tersedia, ketuk salah satu tombol dompet dalam 15 menit
   untuk membuka ringkasan.
-- Gunakan `/dompet`, `/kategori`, `/bulanini [kode dompet]`, atau
-  `/terakhir [kode dompet]`. Di grup dengan Privacy Mode, tujukan perintah ke
+- Gunakan `/dompet`, `/kategori`, `/bulanini`, atau `/terakhir`. Tambahkan
+  nama dompet untuk melihat satu dompet, misalnya `/bulanini Kas bersama`.
+  Di grup dengan Privacy Mode, tujukan perintah ke
   username bot, misalnya `/bulanini@nama_bot`.
-- Jika AI teks belum dikonfigurasi, gunakan
-  `/catat {"type":"EXPENSE","wallet":"HOUSEHOLD_SHARED","category":"FOOD","amount":"78rb"}`.
-  Ketuk **Catat** di `/help` untuk melihat contoh pesan atau petunjuk mengirim
-  foto struk. Kamu juga bisa langsung mengirim rincian transaksi.
+- Ketuk **Catat** di `/help` untuk melihat contoh pesan atau petunjuk mengirim
+  foto struk. Kamu juga bisa langsung mengirim rincian transaksi. Untuk
+  pengeluaran tanpa AI teks, gunakan format seperti `/catat beli keluarga 78rb`.
 - Kirim satu foto struk JPEG atau PNG sampai 4 MB saat vision aktif. Caption
   seperti `jajan suami`, `/catat belanja istri`, atau `beli keluarga` cukup.
   Bot mengenali ketiganya sebagai pengeluaran dari dompet suami, dompet istri,

@@ -723,15 +723,28 @@ class Finance:
                   field, _stamp(now + CONFIRMATION_TTL)))
             return reference
 
-    def apply_edit_prompt(self, ctx: Context, reference: str, value: str) -> dict:
+    def bind_edit_prompt(self, ctx: Context, reference: str) -> None:
+        with self.db.connect(write=True) as connection:
+            actor = self._actor(connection, ctx, write=True)
+            result = connection.execute("""
+                UPDATE telegram_edit_prompts SET prompt_message_id = ?
+                WHERE reference = ? AND chat_id = ? AND actor_id = ? AND expires_at > ?
+                    AND (prompt_message_id IS NULL OR prompt_message_id = ?)
+            """, (ctx.message_id, reference, ctx.chat_id, actor["id"], _stamp(self.clock()), ctx.message_id))
+            if not result.rowcount:
+                raise FinanceError("EDIT_PROMPT_EXPIRED", "Buka kembali tombol perubahan untuk mencoba lagi.")
+
+    def apply_edit_prompt(self, ctx: Context, reference: str | int, value: str) -> dict:
         if not isinstance(value, str) or not value.strip():
             raise FinanceError("INVALID_INPUT", "Kirim nilai baru dalam balasan ke pesan bot.")
         with self.db.connect(write=True) as connection:
             actor = self._actor(connection, ctx, write=True)
             now = self.clock()
             prompt = connection.execute("""
-                SELECT * FROM telegram_edit_prompts WHERE reference = ? AND chat_id = ? AND actor_id = ?
-            """, (reference, ctx.chat_id, actor["id"])).fetchone()
+                SELECT * FROM telegram_edit_prompts
+                WHERE chat_id = ? AND actor_id = ? AND (reference = ? OR prompt_message_id = ?)
+            """, (ctx.chat_id, actor["id"], reference if isinstance(reference, str) else None,
+                  reference if type(reference) is int else None)).fetchone()
             if prompt is None or prompt["expires_at"] <= _stamp(now):
                 raise FinanceError("EDIT_PROMPT_EXPIRED", "Permintaan perubahan tidak tersedia. Ketuk tombol perubahan lagi.")
             if prompt["reply_message_id"] not in (None, ctx.message_id):
@@ -743,7 +756,7 @@ class Finance:
             if prompt["reply_message_id"] is None:
                 connection.execute("""
                     UPDATE telegram_edit_prompts SET reply_message_id = ? WHERE reference = ?
-                """, (ctx.message_id, reference))
+                """, (ctx.message_id, prompt["reference"]))
             return revised
 
     def edit_pending(self, ctx: Context, pending_id: str, data: Mapping) -> dict:
@@ -848,14 +861,16 @@ class Finance:
         with self.db.connect() as connection:
             actor = self._actor(connection, ctx)
             wallet, scope, parameters = self._read_scope(connection, actor, ctx, wallet_scope)
+            category_label = None
             if category is not None:
                 category = _text(category, 100)
                 category_row = connection.execute("""
-                    SELECT code FROM categories WHERE code = ? COLLATE NOCASE OR label = ? COLLATE NOCASE
+                    SELECT code, label FROM categories WHERE code = ? COLLATE NOCASE OR label = ? COLLATE NOCASE
                 """, (category, category)).fetchone()
                 if category_row is None:
                     raise FinanceError("INVALID_CATEGORY", "Kategori tidak ditemukan.")
                 category = category_row["code"]
+                category_label = category_row["label"]
                 scope += " AND t.category_code = ?"
                 parameters.append(category)
             wallet_id = wallet["id"] if wallet is not None else None
@@ -883,6 +898,8 @@ class Finance:
             return {
                 "start_date": start.isoformat(), "end_date": (end - timedelta(days=1)).isoformat(),
                 "wallet_scope": wallet["code"] if wallet is not None else "FAMILY",
+                "wallet_label": wallet["label"] if wallet is not None else None,
+                "category_label": category_label,
                 "category": category, "currency": "IDR", "timezone": "Asia/Jakarta", **dict(totals),
                 "net": totals["income"] + totals["transfers_in"] - totals["expense"] - totals["transfers_out"],
                 "by_category": [dict(row) for row in groups],

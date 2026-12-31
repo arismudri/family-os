@@ -5,10 +5,11 @@ import binascii
 import json
 import re
 from dataclasses import dataclass
+from datetime import date, datetime
 from uuid import UUID, uuid4
 
 from .db import MAX_ID
-from .finance import JAKARTA, Context, FinanceError
+from .finance import JAKARTA, MONTHS, Context, FinanceError
 from .providers import ProviderError
 from .receipts import EXPENSE_CATEGORIES, EXPENSE_LANGUAGE, extract_receipt, short_expense
 
@@ -45,10 +46,16 @@ EDIT_PROMPT = re.compile(r"\ABalas pesan ini[^\n]*\n(?:[^\n]*\n)*Kode balasan: (
 COMMANDS = {"/start", "/help", "/catat", "/konfirmasi", "/batal", "/ubah", "/edit",
             "/pilihdompet", "/dompet", "/kategori", "/bulanini", "/terakhir"}
 HELP = (
-    "Misalnya: Beli beras 78rb dari kas bersama. Lalu periksa ringkasan dan ketuk tombol Konfirmasi.\n"
-    "/catat <JSON>, /dompet, /kategori, /bulanini [kode dompet], /terakhir [kode dompet], "
-    "/batal <ID>, /edit <ID pending> <JSON>, /ubah <ID transaksi> <JSON>."
+    "Cara pakai FamilyOS\n\n"
+    "Kirim pesan seperti “Beli beras 78rb dari kas bersama” atau kirim foto struk. "
+    "Periksa ringkasannya, lalu ketuk Konfirmasi, Edit, atau Batal.\n\n"
+    "/dompet — Lihat dompet yang tersedia\n"
+    "/kategori — Lihat kategori transaksi\n"
+    "/bulanini — Lihat laporan bulan ini\n"
+    "/terakhir — Lihat transaksi terbaru dan pilih yang ingin dikoreksi\n\n"
+    "Untuk melihat satu dompet, ketik misalnya /bulanini Kas bersama."
 )
+MONTH_NAMES = {number: name.capitalize() for name, number in MONTHS.items()}
 
 
 def rupiah(value):
@@ -57,21 +64,42 @@ def rupiah(value):
     return "Rp" + f"{value:,}".replace(",", ".")
 
 
-def description(summary):
+def date_text(value):
+    day = date.fromisoformat(value)
+    return f"{day.day} {MONTH_NAMES[day.month]} {day.year}"
+
+
+def transaction_line(summary):
     wallet = summary["wallet_label"] or f"{summary['from_wallet_label']} → {summary['to_wallet_label']}"
+    return f"{KINDS[summary['type']]} · {wallet} · {rupiah(summary['amount'])}"
+
+
+def display_text(value):
+    decoder = json.JSONDecoder()
+    for match in re.finditer(r"[\[{]", value):
+        try:
+            decoder.raw_decode(value, match.start())
+        except (ValueError, RecursionError):
+            continue
+        return "Isi terstruktur disembunyikan"
+    return value
+
+
+def description(summary):
     lines = [
-        f"{KINDS[summary['type']]} · {wallet} · {rupiah(summary['amount'])}",
+        transaction_line(summary),
         f"Kategori: {summary['category_label'] or 'Transfer internal'}",
-        f"Tanggal: {summary['date']} · Oleh: {summary['actor']}",
+        f"Tanggal: {date_text(summary['date'])} · Oleh: {summary['actor']}",
     ]
     for key, name in (("merchant", "Toko"), ("note", "Catatan")):
         if summary.get(key):
-            lines.append(f"{name}: {summary[key]}")
+            lines.append(f"{name}: {display_text(summary[key])}")
     for item in summary.get("items", []):
         quantity = " ".join(str(it) for it in (item.get("quantity"), item.get("unit")) if it is not None)
         category = item.get("category")
         category_label = f" · {EXPENSE_CATEGORIES.get(category, category)}" if category else ""
-        lines.append(f"• {item['raw_name'] or item['name']} | {quantity or 'jumlah belum terbaca'} | "
+        name = display_text(item["raw_name"] or item["name"])
+        lines.append(f"• {name} | {display_text(quantity) or 'jumlah belum terbaca'} | "
                      f"satuan {rupiah(item.get('unit_price'))} | total {rupiah(item.get('total'))}{category_label}")
     receipt = summary.get("receipt")
     if receipt:
@@ -82,15 +110,40 @@ def description(summary):
 
 
 def report_text(report):
-    scope = report["wallet_scope"]
-    if scope == "FAMILY":
-        scope = "Gabungan dompet yang dapat dilihat"
-    if report["category"]:
-        scope += f" · Kategori {report['category']}"
-    return (f"{report['start_date']} s.d. {report['end_date']} · {scope}\n"
-            f"Pemasukan: {rupiah(report['income'])}\nPengeluaran: {rupiah(report['expense'])}\n"
-            f"Transfer masuk: {rupiah(report['transfers_in'])}\nTransfer keluar: {rupiah(report['transfers_out'])}\n"
-            f"Arus bersih: {rupiah(report['net'])}")
+    scope = report["wallet_label"] or "Semua dompet yang bisa dilihat"
+    lines = ["📊 Laporan keuangan",
+             f"{date_text(report['start_date'])} – {date_text(report['end_date'])}",
+             f"Dompet: {scope}"]
+    if report["category_label"]:
+        lines.append(f"Kategori: {report['category_label']}")
+    lines.extend(("", f"Pemasukan: {rupiah(report['income'])}", f"Pengeluaran: {rupiah(report['expense'])}"))
+    if report["transfers_in"] or report["transfers_out"]:
+        lines.extend((f"Transfer masuk: {rupiah(report['transfers_in'])}",
+                      f"Transfer keluar: {rupiah(report['transfers_out'])}"))
+    lines.append(f"Arus bersih: {rupiah(report['net'])}")
+    return "\n".join(lines)
+
+
+def wallets_text(wallets):
+    if not wallets:
+        return "Belum ada dompet yang bisa dilihat di chat ini."
+    lines = ["👛 Dompet di chat ini", ""]
+    for wallet in wallets:
+        access = "" if wallet["can_record"] else " (hanya lihat)"
+        lines.append(f"• {wallet['label']}{access}")
+    lines.extend(("", f"Contoh lihat laporan: /bulanini {wallets[0]['label']}"))
+    return "\n".join(lines)
+
+
+def categories_text(categories):
+    if not categories:
+        return "Belum ada kategori transaksi."
+    lines = ["📂 Kategori transaksi"]
+    for kind in ("EXPENSE", "INCOME"):
+        labels = [f"• {category['label']}" for category in categories if category["kind"] == kind]
+        if labels:
+            lines.extend(("", KINDS[kind], *labels))
+    return "\n".join(lines)
 
 
 def untrusted_data(data):
@@ -126,6 +179,7 @@ class KeyboardReply:
     message: str
     rows: list[list[dict[str, str]]] | None = None
     force_reply: bool = False
+    edit_reference: str | None = None
 
 
 def button(text, callback_data):
@@ -152,11 +206,11 @@ def pending_reply(result):
     warnings = result.get("warnings", [])
     review = "".join(f"\n• {warning}" for warning in warnings)
     # The compact UUID leaves room for the existing token within Telegram's 64-byte limit.
-    pending_id = result["pending_id"]
-    compact_id = compact_uuid(pending_id)
+    compact_id = compact_uuid(result["pending_id"])
+    expiry = datetime.fromisoformat(result["expiry"]).astimezone(JAKARTA)
     return PendingReply(
-        f"Periksa ringkasan transaksi\n{description(result['summary'])}{review}\n"
-        f"ID pending: {pending_id}\nBerlaku hingga {result['expiry']}",
+        f"Periksa ringkasan transaksi\n\n{description(result['summary'])}{review}\n\n"
+        f"Konfirmasi sebelum pukul {expiry:%H.%M} WIB.",
         f"fc:{compact_id}:{result['token']}",
         f"fb:{compact_id}",
     )
@@ -194,6 +248,9 @@ class Telegram:
         except (KeyError, ValueError, FinanceError):
             return self.result(correlation, "", "FORBIDDEN")
         try:
+            if "bind_edit_prompt" in request:
+                self.finance.bind_edit_prompt(ctx, request["bind_edit_prompt"])
+                return self.result(correlation, "")
             if "callback_data" in request:
                 return self.result(correlation, self.callback(ctx, request["callback_data"]))
             text = request.get("text", "")
@@ -215,12 +272,15 @@ class Telegram:
                 data = extract_receipt(self.vision_provider, text, image)
                 return self.result(correlation, self.prepare_with_wallet_choice(ctx, data, photo=True))
             replied_to = request.get("reply_to_bot_text")
-            prompt = isinstance(replied_to, str) and EDIT_PROMPT.fullmatch(replied_to)
-            if prompt:
+            if isinstance(replied_to, str) and replied_to.startswith("Balas pesan ini"):
                 if not text:
                     raise FinanceError("INVALID_INPUT", "Balas dengan nilai baru.")
                 if text.split(maxsplit=1)[0] not in COMMANDS:
-                    return self.result(correlation, pending_reply(self.finance.apply_edit_prompt(ctx, prompt[1], text)))
+                    legacy = EDIT_PROMPT.fullmatch(replied_to)
+                    prompt = legacy[1] if legacy else request.get("reply_to_bot_message_id")
+                    if not legacy and (type(prompt) is not int or not 0 < prompt <= MAX_ID):
+                        raise FinanceError("EDIT_PROMPT_EXPIRED", "Ketuk kembali pilihan yang ingin diubah.")
+                    return self.result(correlation, pending_reply(self.finance.apply_edit_prompt(ctx, prompt, text)))
             return self.result(correlation, self.text(ctx, text))
         except FinanceError as error:
             return self.result(correlation, error.user_message, error.code)
@@ -229,8 +289,6 @@ class Telegram:
             message = MEDIA_ERRORS.get(code, "Penyedia AI belum dapat membaca permintaan. Gunakan /catat atau coba lagi.")
             if code == "PROVIDER_UNAVAILABLE" and request.get("photo") is True:
                 message = "Koneksi ke penyedia vision gagal. Coba kirim ulang foto atau catat lewat pesan teks."
-            if isinstance(error, ProviderError) and error.http_status is not None:
-                message += f" (HTTP {error.http_status})"
             return self.result(correlation, message, code)
 
     @staticmethod
@@ -253,6 +311,8 @@ class Telegram:
                 data["inline_keyboard"] = message.rows
             if message.force_reply:
                 data["force_reply"] = True
+            if message.edit_reference:
+                data["edit_reference"] = message.edit_reference
             message = message.message
         return {"ok": error is None, "data": data,
                 "error_code": error, "user_message": message, "correlation_id": correlation}
@@ -291,7 +351,7 @@ class Telegram:
             target = self.finance.get_change_target(ctx, expand_uuid(compact_id), correction=mode == "r")
             fields = [button(label, f"ff:{mode}:{compact_id}:{field}") for field, label in EDIT_FIELDS.items()
                       if field != "category" or target["type"] != "TRANSFER"]
-            return KeyboardReply(f"Pilih bagian yang ingin diubah · {target['id'][:8]} · {rupiah(target['amount'])}",
+            return KeyboardReply(f"Pilih bagian yang ingin diubah.\n\n{transaction_line(target)}",
                                  [fields])
         choice = re.fullmatch(r"ff:([er]):([A-Za-z0-9_-]{22}):(amount|category|note)", data)
         if not choice:
@@ -300,23 +360,21 @@ class Telegram:
         target_id = expand_uuid(compact_id)
         correction = mode == "r"
         if field == "category":
-            target = self.finance.get_change_target(ctx, target_id, correction=correction)
-            labels = [item["label"] for item in self.finance.categories(ctx) if item["kind"] == target["type"]]
-            instruction = "dengan kategori baru.\nPilihan: " + ", ".join(labels)
+            instruction = "dengan nama kategori baru. Lihat daftarnya dengan /kategori."
         elif field == "amount":
             instruction = "dengan nominal baru, misalnya 15rb."
         else:
             instruction = "dengan catatan baru."
         reference = self.finance.create_edit_prompt(ctx, target_id, correction=correction, field=field)
-        return KeyboardReply(f"Balas pesan ini {instruction}\nBerlaku 15 menit.\nKode balasan: {reference}",
-                             force_reply=True)
+        return KeyboardReply(f"Balas pesan ini {instruction}\nBerlaku 15 menit.",
+                             force_reply=True, edit_reference=reference)
 
     def confirm(self, ctx, pending_id, token):
         return "Transaksi tercatat\n" + description(self.finance.confirm(ctx, pending_id, token))
 
     def cancel(self, ctx, pending_id):
         self.finance.cancel(ctx, pending_id)
-        return "Transaksi pending dibatalkan."
+        return "Transaksi dibatalkan."
 
     def select_wallet(self, ctx, message_id, wallet):
         return pending_reply(self.finance.select_wallet(ctx, message_id, wallet))
@@ -350,13 +408,15 @@ class Telegram:
                 return "Ketuk tombol Konfirmasi di bawah ringkasan transaksi."
             return self.confirm(ctx, *tokens)
         if command == "/batal":
+            if not args:
+                return "Ketuk Batal di bawah ringkasan transaksi."
             return self.cancel(ctx, args)
         if command in {"/ubah", "/edit"}:
             pending, _, raw = args.partition(" ")
             if not raw.strip():
                 if command == "/ubah":
-                    return "Buka /terakhir dan ketuk Koreksi, atau kirim /ubah <ID> <JSON perubahan>."
-                return "Ketuk Edit di ringkasan, atau kirim /edit <ID> <JSON perubahan>."
+                    return "Buka /terakhir, lalu pilih transaksi yang ingin dikoreksi."
+                return "Ketuk Edit di bawah ringkasan transaksi."
             edit = self.finance.prepare_correction if command == "/ubah" else self.finance.edit_pending
             return pending_reply(edit(ctx, pending, edit_data(raw)))
         if command == "/catat":
@@ -369,9 +429,9 @@ class Telegram:
                 return "Ketuk tombol dompet pada balasan bot."
             return self.select_wallet(ctx, int(message_id), wallet)
         if command == "/dompet":
-            return json.dumps(self.finance.wallets(ctx), ensure_ascii=False)
+            return wallets_text(self.finance.wallets(ctx))
         if command == "/kategori":
-            return json.dumps(self.finance.categories(ctx), ensure_ascii=False)
+            return categories_text(self.finance.categories(ctx))
         if command == "/bulanini":
             return report_text(self.finance.report(ctx, args or None))
         if command == "/terakhir":
@@ -409,9 +469,11 @@ class Telegram:
         entries = self.finance.recent(ctx, scope)
         if not entries:
             return "Belum ada transaksi tercatat pada cakupan ini."
-        message = "\n".join(f"{item['id']} · {item['date']} · {KINDS[item['type']]} · "
-                            f"{item['wallet_label'] or item['from_wallet_label'] + ' → ' + item['to_wallet_label']} · "
-                            f"{rupiah(item['amount'])}" for item in entries)
-        rows = [[button(f"Koreksi {item['id'][:8]}", "fr:" + compact_uuid(item["id"]))]
-                for item in entries if item["can_correct"]]
-        return KeyboardReply(message, rows)
+        lines = ["🧾 Transaksi terakhir"]
+        rows = []
+        for number, item in enumerate(entries, start=1):
+            lines.extend(("", f"{number}. {transaction_line(item)}",
+                          f"{date_text(item['date'])} · {item['category_label'] or 'Transfer internal'}"))
+            if item["can_correct"]:
+                rows.append([button(f"Koreksi transaksi {number}", "fr:" + compact_uuid(item["id"]))])
+        return KeyboardReply("\n".join(lines), rows)
