@@ -16,6 +16,7 @@ from .db import Database, MAX_ID
 JAKARTA = ZoneInfo("Asia/Jakarta")
 MAX_AMOUNT = 10**12
 CONFIRMATION_TTL = timedelta(minutes=15)
+EDIT_PROMPT_FIELDS = {"amount", "category", "note"}
 TRANSACTION_KEYS = {
     "type", "wallet", "from_wallet", "to_wallet", "amount", "category", "date",
     "merchant", "note", "items", "receipt", "currency",
@@ -53,7 +54,7 @@ def parse_amount(value: object, *, allow_zero: bool = False) -> int:
         rupiah = value
     elif isinstance(value, str) and len(value) <= 40:
         value = re.sub(r"^rp\.?\s*", "", value.strip().casefold())
-        match = re.fullmatch(r"([0-9.,]+)\s*(rb|ribu|jt|juta)?", value)
+        match = re.fullmatch(r"([0-9.,]+)\s*(rb|ribu|k|jt|juta)?", value)
         if not match:
             raise error
         number, suffix = match.groups()
@@ -65,7 +66,7 @@ def parse_amount(value: object, *, allow_zero: bool = False) -> int:
             normalized = number.replace(",", ".")
         else:
             raise error
-        factors = {"rb": 1000, "ribu": 1000, "jt": 10**6, "juta": 10**6, None: 1}
+        factors = {"rb": 1000, "ribu": 1000, "k": 1000, "jt": 10**6, "juta": 10**6, None: 1}
         numerator, denominator = Decimal(normalized).as_integer_ratio()
         rupiah, remainder = divmod(numerator * factors[suffix], denominator)
         if remainder:
@@ -479,7 +480,8 @@ class Finance:
                 raise FinanceError("SOURCE_ALREADY_PROCESSED", "Pesan ini sudah diproses. Kirim pesan baru untuk pencatatan baru.")
             return replay
 
-    def receipt_wallet_draft(self, ctx: Context, data: Mapping | None = None) -> list[dict]:
+    def wallet_draft(self, ctx: Context, data: Mapping | None = None) -> list[dict]:
+        # Reuse the existing receipt draft table for expense messages from either input.
         with self.db.connect(write=data is not None) as connection:
             actor = self._actor(connection, ctx, write=True)
             now = self.clock()
@@ -498,14 +500,14 @@ class Finance:
             if draft is None:
                 return []
             if draft["expires_at"] <= at:
-                raise FinanceError("RECEIPT_DRAFT_EXPIRED", "Waktu memilih dompet habis. Kirim ulang foto struk.")
+                raise FinanceError("RECEIPT_DRAFT_EXPIRED", "Waktu memilih dompet habis. Kirim ulang pesan awal.")
             wallets = self._wallet_list(connection, actor, ctx, record=True)
             if not wallets:
                 raise FinanceError("WALLET_UNAVAILABLE", "Tidak ada dompet yang dapat dipakai dalam chat ini.")
             return [{"code": wallet["code"], "label": wallet["label"]} for wallet in wallets]
 
-    def select_receipt_wallet(self, ctx: Context, photo_message_id: int, wallet: str) -> dict:
-        source = Context(ctx.actor_id, ctx.chat_id, ctx.chat_type, photo_message_id)
+    def select_wallet(self, ctx: Context, message_id: int, wallet: str) -> dict:
+        source = Context(ctx.actor_id, ctx.chat_id, ctx.chat_type, message_id)
         with self.db.connect(write=True) as connection:
             actor = self._actor(connection, source, write=True)
             now = self.clock()
@@ -513,24 +515,34 @@ class Finance:
             draft = connection.execute("""
                 SELECT expires_at, payload FROM receipt_wallet_drafts
                 WHERE chat_id = ? AND message_id = ? AND actor_id = ?
-            """, (ctx.chat_id, photo_message_id, actor["id"])).fetchone()
+            """, (ctx.chat_id, message_id, actor["id"])).fetchone()
             if draft is None:
-                raise FinanceError("RECEIPT_DRAFT_NOT_FOUND", "Draf struk tidak ditemukan di chat ini.")
+                raise FinanceError("RECEIPT_DRAFT_NOT_FOUND", "Draf pengeluaran tidak ditemukan di chat ini.")
             existing = self._replay_prepare(connection, source, actor, at, "PREPARE")
             if existing is not None:
                 return existing
             if draft["payload"] is None or draft["expires_at"] <= at:
-                raise FinanceError("RECEIPT_DRAFT_EXPIRED", "Waktu memilih dompet habis. Kirim ulang foto struk.")
+                raise FinanceError("RECEIPT_DRAFT_EXPIRED", "Waktu memilih dompet habis. Kirim ulang pesan awal.")
             data = json.loads(draft["payload"]) | {"wallet": wallet}
             result = self._new_pending(connection, actor, source, data, now, request_kind="PREPARE")
             connection.execute("""
                 UPDATE receipt_wallet_drafts SET payload = NULL WHERE chat_id = ? AND message_id = ?
-            """, (ctx.chat_id, photo_message_id))
+            """, (ctx.chat_id, message_id))
             return result
 
     def _owned_transaction(
-        self, connection: sqlite3.Connection, actor: sqlite3.Row, ctx: Context, transaction_id: str
+        self, connection: sqlite3.Connection, actor: sqlite3.Row, ctx: Context, transaction_id: str,
+        *, allow_short_id: bool = False,
     ) -> sqlite3.Row:
+        if allow_short_id and isinstance(transaction_id, str) and re.fullmatch(r"[0-9a-fA-F]{8}", transaction_id):
+            matches = connection.execute("""
+                SELECT * FROM transactions WHERE id GLOB ? AND chat_id = ? AND created_by = ?
+                LIMIT 2
+            """, (transaction_id.lower() + "-*", ctx.chat_id, actor["id"])).fetchall()
+            if len(matches) > 1:
+                raise FinanceError("AMBIGUOUS_TRANSACTION_ID", "Ada beberapa transaksi dengan ID itu. Gunakan ID lengkap.")
+            if matches:
+                return matches[0]
         if not isinstance(transaction_id, str) or len(transaction_id) != 36:
             raise FinanceError("TRANSACTION_NOT_FOUND", "Transaksi tidak ditemukan di chat ini.")
         try:
@@ -549,9 +561,13 @@ class Finance:
     ) -> None:
         transaction = self._owned_transaction(connection, actor, ctx, transaction_id)
         allowed = {wallet["id"] for wallet in self._wallet_list(connection, actor, ctx, record=True)}
-        wallet_ids = {transaction["wallet_id"], transaction["from_wallet_id"], transaction["to_wallet_id"]}
-        if not (wallet_ids - {None}) <= allowed:
+        if not self._has_record_access(transaction, allowed):
             raise FinanceError("WALLET_UNAVAILABLE", "Dompet tersebut tidak tersedia dalam chat ini.")
+
+    @staticmethod
+    def _has_record_access(transaction: sqlite3.Row, allowed: set[str]) -> bool:
+        wallet_ids = {transaction["wallet_id"], transaction["from_wallet_id"], transaction["to_wallet_id"]}
+        return (wallet_ids - {None}) <= allowed
 
     def confirm(self, ctx: Context, pending_id: str, token: str) -> dict:
         if not isinstance(token, str) or not re.fullmatch(r"[A-Za-z0-9_-]{32}", token):
@@ -635,38 +651,99 @@ class Finance:
     ) -> dict:
         with self.db.connect(write=True) as connection:
             actor = self._actor(connection, ctx, write=True)
-            now = self.clock()
+            transaction = self._owned_transaction(connection, actor, ctx, transaction_id, allow_short_id=True)
+            return self._apply_changes(connection, actor, ctx, transaction, data, request_kind, self.clock())
+
+    def _require_change_target(
+        self, connection: sqlite3.Connection, actor: sqlite3.Row, ctx: Context, transaction: sqlite3.Row,
+        request_kind: str,
+    ) -> None:
+        self._require_record_access(connection, actor, ctx, transaction["id"])
+        expected = "PENDING" if request_kind == "EDIT" else "CONFIRMED"
+        if transaction["status"] != expected or transaction["superseded_by"] is not None:
+            raise FinanceError("REVISION_CONFLICT", "Status transaksi ini tidak memungkinkan perubahan tersebut.")
+
+    def _apply_changes(
+        self, connection: sqlite3.Connection, actor: sqlite3.Row, ctx: Context, transaction: sqlite3.Row,
+        data: Mapping, request_kind: str, now: datetime,
+    ) -> dict:
+        transaction_id = transaction["id"]
+        replay = self._replay_prepare(connection, ctx, actor, _stamp(now), request_kind, transaction_id)
+        if replay is not None:
+            return replay
+        self._require_change_target(connection, actor, ctx, transaction, request_kind)
+        data = _checked_data(data, TRANSACTION_KEYS)
+        if not data:
+            raise FinanceError("INVALID_INPUT", "Tentukan data transaksi yang ingin diperbaiki.")
+        summary = self._summary(connection, transaction_id)
+        original = {name: summary[name] for name in TRANSACTION_KEYS}
+        if data.get("type", summary["type"]) != summary["type"]:
+            for key in ("wallet", "from_wallet", "to_wallet", "category"):
+                original[key] = None
+        editing = request_kind == "EDIT"
+        revised = self._new_pending(
+            connection, actor, ctx, {**original, **data}, now, request_kind=request_kind,
+            request_target=transaction_id,
+            correction_of=transaction["correction_of"] if editing else transaction_id,
+            revision=transaction["revision"] if editing else transaction["revision"] + 1,
+        )
+        if editing:
+            self._cancel_pending(
+                connection, actor["id"], transaction_id, _stamp(now),
+                replacement=revised["pending_id"],
+            )
+        return revised
+
+    def get_change_target(self, ctx: Context, transaction_id: str, *, correction: bool) -> dict:
+        request_kind = "CORRECT" if correction else "EDIT"
+        with self.db.connect() as connection:
+            actor = self._actor(connection, ctx, write=True)
             transaction = self._owned_transaction(connection, actor, ctx, transaction_id)
-            transaction_id = transaction["id"]
-            replay = self._replay_prepare(
-                connection, ctx, actor, _stamp(now), request_kind, transaction_id
+            self._require_change_target(connection, actor, ctx, transaction, request_kind)
+            return self._summary(connection, transaction["id"])
+
+    def create_edit_prompt(self, ctx: Context, transaction_id: str, *, correction: bool, field: str) -> str:
+        if field not in EDIT_PROMPT_FIELDS:
+            raise FinanceError("INVALID_INPUT", "Kolom perubahan tidak dikenal.")
+        request_kind = "CORRECT" if correction else "EDIT"
+        with self.db.connect(write=True) as connection:
+            actor = self._actor(connection, ctx, write=True)
+            transaction = self._owned_transaction(connection, actor, ctx, transaction_id)
+            self._require_change_target(connection, actor, ctx, transaction, request_kind)
+            if field == "category" and transaction["type"] == "TRANSFER":
+                raise FinanceError("INVALID_CATEGORY", "Transfer internal tidak memiliki kategori.")
+            now = self.clock()
+            connection.execute("DELETE FROM telegram_edit_prompts WHERE expires_at <= ?", (_stamp(now),))
+            reference = uuid4().hex
+            connection.execute("""
+                INSERT INTO telegram_edit_prompts (reference, transaction_id, chat_id, actor_id, request_kind,
+                                                   field, expires_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+            """, (reference, transaction["id"], ctx.chat_id, actor["id"], request_kind,
+                  field, _stamp(now + CONFIRMATION_TTL)))
+            return reference
+
+    def apply_edit_prompt(self, ctx: Context, reference: str, value: str) -> dict:
+        if not isinstance(value, str) or not value.strip():
+            raise FinanceError("INVALID_INPUT", "Kirim nilai baru dalam balasan ke pesan bot.")
+        with self.db.connect(write=True) as connection:
+            actor = self._actor(connection, ctx, write=True)
+            now = self.clock()
+            prompt = connection.execute("""
+                SELECT * FROM telegram_edit_prompts WHERE reference = ? AND chat_id = ? AND actor_id = ?
+            """, (reference, ctx.chat_id, actor["id"])).fetchone()
+            if prompt is None or prompt["expires_at"] <= _stamp(now):
+                raise FinanceError("EDIT_PROMPT_EXPIRED", "Permintaan perubahan tidak tersedia. Ketuk tombol perubahan lagi.")
+            if prompt["reply_message_id"] not in (None, ctx.message_id):
+                raise FinanceError("EDIT_PROMPT_USED", "Balasan ini sudah diproses. Buka ringkasan baru untuk mengubah lagi.")
+            transaction = self._owned_transaction(connection, actor, ctx, prompt["transaction_id"])
+            revised = self._apply_changes(
+                connection, actor, ctx, transaction, {prompt["field"]: value}, prompt["request_kind"], now,
             )
-            if replay is not None:
-                return replay
-            self._require_record_access(connection, actor, ctx, transaction_id)
-            editing = request_kind == "EDIT"
-            expected = "PENDING" if editing else "CONFIRMED"
-            if transaction["status"] != expected or transaction["superseded_by"] is not None:
-                raise FinanceError("REVISION_CONFLICT", "Status transaksi ini tidak memungkinkan perubahan tersebut.")
-            data = _checked_data(data, TRANSACTION_KEYS)
-            if not data:
-                raise FinanceError("INVALID_INPUT", "Tentukan data transaksi yang ingin diperbaiki.")
-            summary = self._summary(connection, transaction_id)
-            original = {name: summary[name] for name in TRANSACTION_KEYS}
-            if data.get("type", summary["type"]) != summary["type"]:
-                for key in ("wallet", "from_wallet", "to_wallet", "category"):
-                    original[key] = None
-            revised = self._new_pending(
-                connection, actor, ctx, {**original, **data}, now, request_kind=request_kind,
-                request_target=transaction_id,
-                correction_of=transaction["correction_of"] if editing else transaction_id,
-                revision=transaction["revision"] if editing else transaction["revision"] + 1,
-            )
-            if editing:
-                self._cancel_pending(
-                    connection, actor["id"], transaction_id, _stamp(now),
-                    replacement=revised["pending_id"],
-                )
+            if prompt["reply_message_id"] is None:
+                connection.execute("""
+                    UPDATE telegram_edit_prompts SET reply_message_id = ? WHERE reference = ?
+                """, (ctx.message_id, reference))
             return revised
 
     def edit_pending(self, ctx: Context, pending_id: str, data: Mapping) -> dict:
@@ -739,12 +816,20 @@ class Finance:
         with self.db.connect() as connection:
             actor = self._actor(connection, ctx)
             _, scope, parameters = self._read_scope(connection, actor, ctx, wallet_scope)
+            allowed = {wallet["id"] for wallet in self._wallet_list(connection, actor, ctx, record=True)}
             identifiers = connection.execute(f"""
-                SELECT t.id FROM transactions t JOIN chats ON chats.telegram_chat_id = t.chat_id
+                SELECT t.id, t.chat_id, t.created_by, t.wallet_id, t.from_wallet_id, t.to_wallet_id
+                FROM transactions t JOIN chats ON chats.telegram_chat_id = t.chat_id
                 WHERE t.status = 'CONFIRMED' AND t.superseded_by IS NULL {scope}
                 ORDER BY t.effective_date DESC, t.confirmed_at DESC, t.id DESC LIMIT ?
             """, (*parameters, limit))
-            return [self._summary(connection, row["id"]) for row in identifiers]
+            return [
+                self._summary(connection, row["id"]) | {
+                    "can_correct": row["chat_id"] == ctx.chat_id and row["created_by"] == actor["id"]
+                    and self._has_record_access(row, allowed),
+                }
+                for row in identifiers
+            ]
 
     def report(
         self, ctx: Context, wallet_scope: str | None = None, month: str | None = None,

@@ -42,7 +42,7 @@ ITEM_CATEGORY_HINT = "\nKategori item: " + ", ".join(
 
 
 def short_expense(text, *, manual=False):
-    amount = r"(?:rp\.?\s*)?[0-9](?:[0-9.,]*[0-9])?(?:\s*(?:rb|ribu|jt|juta))?"
+    amount = r"(?:rp\.?\s*)?[0-9](?:[0-9.,]*[0-9])?(?:\s*(?:rb|ribu|k|jt|juta))?"
     verb = r"(?P<verb>jajan|belanja|beli)"
     owner = r"(?P<owner>suami|istri|keluarga)"
     text = text.strip()

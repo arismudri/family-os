@@ -154,6 +154,69 @@ class TelegramTests(unittest.TestCase):
         self.assertTrue(result["correlation_id"])
         return result
 
+    def test_edit_and_correct_through_prompt_and_history_buttons(self):
+        chat = -100123
+        prepared = self.respond(event(1, chat=chat, text="jajan keluarga 15k"))
+        confirm, cancel, edit = prepared["data"]["inline_keyboard"][0]
+        self.assertEqual([button["text"] for button in (confirm, cancel, edit)], ["Konfirmasi", "Batal", "Edit"])
+        menu = self.respond(event(2, chat=chat, callback_data=edit["callback_data"]))
+        amount, category, note = menu["data"]["inline_keyboard"][0]
+        self.assertEqual([button["text"] for button in (amount, category, note)], ["Nominal", "Kategori", "Catatan"])
+        prompt = self.respond(event(3, chat=chat, callback_data=amount["callback_data"]))
+        self.assertTrue(prompt["data"]["force_reply"])
+        reply = {"text": "18rb", "reply_to_bot_text": prompt["user_message"]}
+        self.assertFalse(self.respond(event(4, actor=222, chat=chat, **reply))["ok"])
+        self.assertFalse(self.respond(event(4, **reply))["ok"])
+        invalid = self.respond(event(4, chat=chat, **(reply | {"text": "salah"})))
+        self.assertEqual(invalid["error_code"], "INVALID_AMOUNT")
+        edited = self.respond(event(5, chat=chat, **reply))
+        self.assertIn("Rp18.000", edited["user_message"])
+        self.assertEqual(self.respond(event(5, chat=chat, **reply))["data"], edited["data"])
+        self.assertFalse(self.respond(event(6, chat=chat, **reply))["ok"])
+        self.assertFalse(self.respond(event(7, chat=chat, callback_data=confirm["callback_data"]))["ok"])
+        final = self.respond(event(8, chat=chat, callback_data=edited["data"]["callback_data"]))
+        self.assertIn("Transaksi tercatat", final["user_message"])
+
+        visible = self.respond(event(9, actor=222, chat=chat, text="/terakhir"))
+        self.assertIn("Rp18.000", visible["user_message"])
+        self.assertNotIn("inline_keyboard", visible["data"])
+        recent = self.respond(event(9, chat=chat, text="/terakhir"))
+        [[correct]] = recent["data"]["inline_keyboard"]
+        correction = self.respond(event(10, chat=chat, callback_data=correct["callback_data"]))
+        field = next(button for button in correction["data"]["inline_keyboard"][0] if button["text"] == "Kategori")
+        prompt = self.respond(event(11, chat=chat, callback_data=field["callback_data"]))
+        revised = self.respond(event(12, chat=chat, reply_to_bot_text=prompt["user_message"], text="Transportasi"))
+        self.assertIn("Kategori: Transportasi", revised["user_message"])
+        with self.db.connect() as connection:
+            self.assertEqual(connection.execute("SELECT category_code FROM transactions WHERE status='CONFIRMED'")
+                             .fetchone()[0], "FOOD")
+        final = self.respond(event(13, chat=chat, callback_data=revised["data"]["callback_data"]))
+        self.assertIn("Kategori: Transportasi", final["user_message"])
+        self.text.extract.assert_not_called()
+        self.vision.extract.assert_not_called()
+
+    def test_cancel_command_takes_precedence_when_replying_to_edit_prompt(self):
+        prepared = self.respond(event(text="jajan keluarga 15k"))
+        edit = prepared["data"]["inline_keyboard"][0][2]
+        menu = self.respond(event(2, callback_data=edit["callback_data"]))
+        note = menu["data"]["inline_keyboard"][0][2]
+        prompt = self.respond(event(3, callback_data=note["callback_data"]))
+        pending_id = next(line.removeprefix("ID pending: ") for line in prepared["user_message"].splitlines()
+                          if line.startswith("ID pending: "))
+        reply = self.respond(event(4, text=f"/batal {pending_id}", reply_to_bot_text=prompt["user_message"]))
+        self.assertIn("dibatalkan", reply["user_message"])
+        with self.db.connect() as connection:
+            self.assertEqual([row[0] for row in connection.execute("SELECT status FROM transactions")], ["CANCELLED"])
+
+    def test_record_button_and_manual_command_prompt_for_details_or_receipt(self):
+        help_response = self.respond(event(text="/help"))
+        [[record]] = help_response["data"]["inline_keyboard"]
+        self.assertEqual(record["text"], "Catat")
+        response = self.respond(event(2, callback_data=record["callback_data"]))
+        self.assertIn("kirim foto struk", response["user_message"])
+        self.assertEqual(self.respond(event(3, text="/catat"))["user_message"], response["user_message"])
+        self.text.extract.assert_not_called()
+
     def test_missing_context_and_disallowed_chat_never_call_providers(self):
         for request in ({}, event(actor=333, text="beli"), event(chat=-888, photo=True)):
             self.assertEqual(self.respond(request)["error_code"], "FORBIDDEN")
@@ -199,26 +262,33 @@ class TelegramTests(unittest.TestCase):
                       {"raw_name": "Kantong belanja", "category": "invented"}],
         }
         photo = event(photo=True, text="Jajan", image=base64.b64encode(PNG).decode())
-        choices = self.respond(photo)["user_message"]
-        shared = "/pilihdompet 1 HOUSEHOLD_SHARED"
-        self.assertIn(shared, choices)
-        self.assertIn("/pilihdompet 1 HUSBAND_PERSONAL", choices)
-        self.assertNotIn("WIFE_PERSONAL", choices)
-        self.assertNotIn("/konfirmasi", choices)
+        choices = self.respond(photo)
+        buttons = choices["data"]["wallet_buttons"]
+        shared = next(button["callback_data"] for button in buttons if button["text"] == "Kas bersama")
+        self.assertEqual(buttons, [
+            {"text": "Dompet suami", "callback_data": "fw:1:HUSBAND_PERSONAL"},
+            {"text": "Kas bersama", "callback_data": "fw:1:HOUSEHOLD_SHARED"},
+        ])
+        self.assertNotIn("/pilihdompet", choices["user_message"])
         with self.db.connect() as connection:
             self.assertEqual(connection.execute("SELECT COUNT(*) FROM transactions").fetchone()[0], 0)
         self.telegram = Telegram(Finance(Database(self.db.path), self.finance.clock), self.text)
-        self.assertEqual(self.respond(event(photo=True))["user_message"], choices)
-        self.assertEqual(self.respond(event(2, actor=222, text=shared))["error_code"], "RECEIPT_DRAFT_NOT_FOUND")
-        self.assertEqual(self.respond(event(2, chat=-100123, text=shared))["error_code"], "RECEIPT_DRAFT_NOT_FOUND")
-        self.assertEqual(self.respond(event(2, text="/pilihdompet 1 WIFE_PERSONAL"))["error_code"], "WALLET_UNAVAILABLE")
-        prepared = self.respond(event(3, text=shared))
+        self.assertEqual(self.respond(event(photo=True))["data"]["wallet_buttons"], buttons)
+        self.assertEqual(self.respond(event(2, actor=222, callback_data=shared))["error_code"],
+                         "RECEIPT_DRAFT_NOT_FOUND")
+        self.assertEqual(self.respond(event(2, chat=-100123, callback_data=shared))["error_code"],
+                         "RECEIPT_DRAFT_NOT_FOUND")
+        self.assertEqual(self.respond(event(2, callback_data="fw:1:WIFE_PERSONAL"))["error_code"],
+                         "WALLET_UNAVAILABLE")
+        prepared = self.respond(event(3, callback_data=shared))
         pending = prepared["user_message"]
         self.assertIn("Kas bersama", pending)
         self.assertIn("Kategori: Makan dan minum", pending)
         self.assertIn("Sembako", pending)
         self.assertIn("Pengeluaran lainnya", pending)
-        self.assertEqual(self.respond(event(4, text=shared))["user_message"], pending)
+        self.assertEqual(self.respond(event(4, callback_data=shared))["user_message"], pending)
+        with self.db.connect() as connection:
+            self.assertEqual([row[0] for row in connection.execute("SELECT status FROM transactions")], ["PENDING"])
         final = self.respond(event(5, callback_data=prepared["data"]["callback_data"]))
         self.assertIn("Transaksi tercatat", final["user_message"])
         self.assertIn("Rp78.000", self.respond(event(6, text="/terakhir HOUSEHOLD_SHARED"))["user_message"])
@@ -254,23 +324,22 @@ class TelegramTests(unittest.TestCase):
 
     def test_unavailable_receipt_wallet_offers_only_permitted_choices(self):
         image = base64.b64encode(PNG).decode()
-        for number, caption, actor, chat, own_wallet, unavailable_wallet in (
-            (10, "jajan istri", 111, 111, "HUSBAND_PERSONAL", "WIFE_PERSONAL"),
-            (11, "/catat jajan istri", 111, 111, "HUSBAND_PERSONAL", "WIFE_PERSONAL"),
-            (12, "jajan istri", 222, -100123, None, "WIFE_PERSONAL"),
+        for number, caption, actor, chat, codes in (
+            (10, "jajan istri", 111, 111, ["HUSBAND_PERSONAL", "HOUSEHOLD_SHARED"]),
+            (11, "/catat jajan istri", 111, 111, ["HUSBAND_PERSONAL", "HOUSEHOLD_SHARED"]),
+            (12, "jajan istri", 222, -100123, ["HOUSEHOLD_SHARED"]),
         ):
             with self.subTest(caption=caption, chat=chat):
                 photo = event(number, actor, chat, text=caption, photo=True, image=image)
                 reply = self.respond(photo)
                 self.assertTrue(reply["ok"], reply)
                 self.assertNotIn("callback_data", reply["data"])
-                choices = reply["user_message"]
-                self.assertNotIn(unavailable_wallet, choices)
-                self.assertIn(f"/pilihdompet {number} HOUSEHOLD_SHARED", choices)
-                if own_wallet:
-                    self.assertIn(f"/pilihdompet {number} {own_wallet}", choices)
-                else:
-                    self.assertNotIn("HUSBAND_PERSONAL", choices)
+                self.assertIn("Dompet tersebut tidak tersedia", reply["user_message"])
+                self.assertNotIn("/pilihdompet", reply["user_message"])
+                buttons = reply["data"]["wallet_buttons"]
+                self.assertEqual([button["callback_data"] for button in buttons],
+                                 [f"fw:{number}:{code}" for code in codes])
+                self.assertTrue(all(len(button["callback_data"].encode()) <= 64 for button in buttons))
         with self.db.connect() as connection:
             self.assertEqual(connection.execute("SELECT COUNT(*) FROM transactions").fetchone()[0], 0)
         self.assertEqual(self.respond(event(13, text="/pilihdompet 10 WIFE_PERSONAL"))["error_code"],
@@ -280,11 +349,42 @@ class TelegramTests(unittest.TestCase):
         self.assertIn("callback_data", pending["data"])
         self.assertEqual(self.vision.extract.call_count, 3)
 
+    def test_wallet_button_rejects_malformed_and_expired_selection(self):
+        self.respond(event(photo=True, text="jajan istri", image=base64.b64encode(PNG).decode()))
+        for data in ("fw:1", "fw:9999999999999999999:HOUSEHOLD_SHARED", "fw:0:HOUSEHOLD_SHARED"):
+            self.assertEqual(self.respond(event(2, callback_data=data))["error_code"], "INVALID_WALLET_CHOICE")
+        self.finance.clock = lambda: datetime(2026, 12, 30, 0, 16, tzinfo=UTC)
+        expired = self.respond(event(3, callback_data="fw:1:HOUSEHOLD_SHARED"))
+        self.assertEqual(expired["error_code"], "RECEIPT_DRAFT_EXPIRED")
+        self.vision.extract.assert_called_once()
+
     def test_short_expense_text_with_amount_prepares_without_ai(self):
         response = self.respond(event(text="/catat beli keluarga Rp12.000"))
         self.assertIn("Pengeluaran · Kas bersama · Rp12.000", response["user_message"])
         self.assertIn("callback_data", response["data"])
         self.text.extract.assert_not_called()
+
+    def test_text_expense_with_unavailable_wallet_can_choose_and_confirm(self):
+        self.text.extract.return_value = {"intent": "prepare", "data": DATA | {
+            "wallet": "WIFE_PERSONAL", "amount": "15k", "note": "mie gacoan",
+        }}
+        request = event(text="jajan istri mie gacoan 15k")
+        reply = self.respond(request)
+        self.assertTrue(reply["ok"], reply)
+        buttons = reply["data"]["wallet_buttons"]
+        self.assertEqual([button["text"] for button in buttons], ["Dompet suami", "Kas bersama"])
+        self.assertNotIn("Struk", reply["user_message"])
+        self.assertEqual(self.respond(request)["data"]["wallet_buttons"], buttons)
+        picked = self.respond(event(2, callback_data=buttons[1]["callback_data"]))
+        self.assertIn("Kas bersama · Rp15.000", picked["user_message"])
+        self.assertIn("Catatan: mie gacoan", picked["user_message"])
+        with self.db.connect() as connection:
+            self.assertEqual(connection.execute("SELECT status, source FROM transactions").fetchone()[:],
+                             ("PENDING", "TEXT"))
+        final = self.respond(event(3, callback_data=picked["data"]["callback_data"]))
+        self.assertIn("Transaksi tercatat", final["user_message"])
+        self.text.extract.assert_called_once()
+        self.vision.extract.assert_not_called()
         self.vision.extract.assert_not_called()
 
     def test_manual_expense_with_owner_first_and_item_prepares_without_ai(self):
@@ -323,6 +423,30 @@ class TelegramTests(unittest.TestCase):
         self.vision.extract.assert_not_called()
         with self.db.connect() as connection:
             self.assertEqual(connection.execute("SELECT status FROM transactions").fetchone()[0], "PENDING")
+
+    def test_cancel_button_and_command_cancel_only_owned_pending_transactions(self):
+        prepared = self.respond(event(text="jajan keluarga 15k"))
+        cancel = prepared["data"]["cancel_callback_data"]
+        confirm = prepared["data"]["callback_data"]
+        self.assertLessEqual(len(cancel.encode()), 64)
+        for request in (event(2, actor=222, callback_data=cancel), event(2, chat=-100123, callback_data=cancel)):
+            self.assertEqual(self.respond(request)["error_code"], "TRANSACTION_NOT_FOUND")
+        self.assertEqual(self.respond(event(2, callback_data="fb:invalid"))["error_code"], "INVALID_CANCEL")
+        self.assertIn("dibatalkan", self.respond(event(3, callback_data=cancel))["user_message"])
+        self.assertTrue(self.respond(event(4, callback_data=cancel))["ok"])
+        self.assertEqual(self.respond(event(5, callback_data=confirm))["error_code"], "NOT_PENDING")
+
+        prepared = self.respond(event(6, text="belanja keluarga 17k"))
+        pending_id = next(line.removeprefix("ID pending: ") for line in prepared["user_message"].splitlines()
+                          if line.startswith("ID pending: "))
+        self.assertTrue(self.respond(event(7, text=f"/batal {pending_id}"))["ok"])
+        with self.db.connect() as connection:
+            self.assertEqual(connection.execute("SELECT status, COUNT(*) FROM transactions GROUP BY status")
+                             .fetchone()[:], ("CANCELLED", 2))
+            self.assertEqual(connection.execute("SELECT COUNT(*) FROM audit_logs WHERE action = 'CANCEL'")
+                             .fetchone()[0], 2)
+        self.text.extract.assert_not_called()
+        self.vision.extract.assert_not_called()
 
     def test_vision_http_failure_shows_status_without_provider_details(self):
         self.telegram.vision_provider = JSONProvider("https://test.invalid/v1", "mock", "test-key")

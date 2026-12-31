@@ -7,6 +7,7 @@ import re
 from dataclasses import dataclass
 from uuid import UUID, uuid4
 
+from .db import MAX_ID
 from .finance import JAKARTA, Context, FinanceError
 from .providers import ProviderError
 from .receipts import EXPENSE_CATEGORIES, EXPENSE_LANGUAGE, extract_receipt, short_expense
@@ -14,7 +15,7 @@ from .receipts import EXPENSE_CATEGORIES, EXPENSE_LANGUAGE, extract_receipt, sho
 TEXT_INSTRUCTIONS = """Tafsirkan pesan bahasa Indonesia menjadi satu objek JSON.
 Untuk pencatatan buat {"intent":"prepare","data":{...}}. Kunci data yang boleh:
 type (EXPENSE, INCOME, TRANSFER), wallet, from_wallet, to_wallet, category,
-amount (nominal persis dari pesan, boleh teks seperti '75rb'), date (pertahankan
+amount (nominal persis dari pesan, boleh teks seperti '75rb' atau '15k'), date (pertahankan
 'hari ini', 'kemarin', atau tanggal eksplisit pengguna), merchant, note.
 Kode dompet HUSBAND_PERSONAL, WIFE_PERSONAL,
 HOUSEHOLD_SHARED. Jangan pilih dompet bila pengguna tidak memilihnya.
@@ -39,6 +40,10 @@ MEDIA_ERRORS = {
     "RATE_LIMITED": "Penyedia AI sedang membatasi permintaan. Coba lagi nanti atau gunakan perintah manual.",
 }
 KINDS = {"EXPENSE": "Pengeluaran", "INCOME": "Pemasukan", "TRANSFER": "Transfer"}
+EDIT_FIELDS = {"amount": "Nominal", "category": "Kategori", "note": "Catatan"}
+EDIT_PROMPT = re.compile(r"\ABalas pesan ini[^\n]*\n(?:[^\n]*\n)*Kode balasan: ([0-9a-f]{32})\Z")
+COMMANDS = {"/start", "/help", "/catat", "/konfirmasi", "/batal", "/ubah", "/edit",
+            "/pilihdompet", "/dompet", "/kategori", "/bulanini", "/terakhir"}
 HELP = (
     "Misalnya: Beli beras 78rb dari kas bersama. Lalu periksa ringkasan dan ketuk tombol Konfirmasi.\n"
     "/catat <JSON>, /dompet, /kategori, /bulanini [kode dompet], /terakhir [kode dompet], "
@@ -107,6 +112,36 @@ def edit_data(raw):
 class PendingReply:
     message: str
     callback_data: str
+    cancel_callback_data: str
+
+
+@dataclass(frozen=True)
+class WalletChoiceReply:
+    message: str
+    buttons: list[dict[str, str]]
+
+
+@dataclass(frozen=True)
+class KeyboardReply:
+    message: str
+    rows: list[list[dict[str, str]]] | None = None
+    force_reply: bool = False
+
+
+def button(text, callback_data):
+    return {"text": text, "callback_data": callback_data}
+
+
+def compact_uuid(identifier):
+    return base64.urlsafe_b64encode(UUID(identifier).bytes).decode("ascii").rstrip("=")
+
+
+def expand_uuid(identifier):
+    return str(UUID(bytes=base64.urlsafe_b64decode(identifier + "==")))
+
+
+def help_reply():
+    return KeyboardReply(HELP, [[button("Catat", "fn:catat")]])
 
 
 def pending_reply(result):
@@ -118,17 +153,22 @@ def pending_reply(result):
     review = "".join(f"\n• {warning}" for warning in warnings)
     # The compact UUID leaves room for the existing token within Telegram's 64-byte limit.
     pending_id = result["pending_id"]
-    compact_id = base64.urlsafe_b64encode(UUID(pending_id).bytes).decode("ascii").rstrip("=")
+    compact_id = compact_uuid(pending_id)
     return PendingReply(
         f"Periksa ringkasan transaksi\n{description(result['summary'])}{review}\n"
         f"ID pending: {pending_id}\nBerlaku hingga {result['expiry']}",
         f"fc:{compact_id}:{result['token']}",
+        f"fb:{compact_id}",
     )
 
 
-def receipt_wallet_text(wallets, photo_message_id, wallet_command):
-    options = "\n".join(f"{wallet['label']}\n{wallet_command} {photo_message_id} {wallet['code']}" for wallet in wallets)
-    return f"Struk sudah terbaca. Pilih dompet dalam 15 menit untuk lanjut.\n\n{options}"
+def wallet_choice_reply(wallets, message_id, *, photo=False, notice=""):
+    intro = "Struk sudah terbaca. " if photo else ""
+    return WalletChoiceReply(
+        f"{notice}{intro}Pilih dompet dalam 15 menit untuk lanjut.",
+        [{"text": wallet["label"], "callback_data": f"fw:{message_id}:{wallet['code']}"}
+         for wallet in wallets],
+    )
 
 
 class Telegram:
@@ -155,11 +195,7 @@ class Telegram:
             return self.result(correlation, "", "FORBIDDEN")
         try:
             if "callback_data" in request:
-                return self.result(correlation, self.confirm_callback(ctx, request["callback_data"]))
-            username = request.get("bot_username", "")
-            wallet_command = "/pilihdompet"
-            if chat_type != "private" and isinstance(username, str) and re.fullmatch(r"[A-Za-z0-9_]{5,32}", username):
-                wallet_command += "@" + username
+                return self.result(correlation, self.callback(ctx, request["callback_data"]))
             text = request.get("text", "")
             if not isinstance(text, str) or len(text) > 4096:
                 raise ProviderError("INVALID_EXTRACTION")
@@ -168,26 +204,23 @@ class Telegram:
                 existing = self.finance.replay_prepare(ctx)
                 if existing is not None:
                     return self.result(correlation, pending_reply(existing))
-                wallets = self.finance.receipt_wallet_draft(ctx)
+                wallets = self.finance.wallet_draft(ctx)
                 if wallets:
-                    return self.result(correlation, receipt_wallet_text(wallets, message, wallet_command))
+                    return self.result(correlation, wallet_choice_reply(wallets, message, photo=True))
                 if self.vision_provider is None:
                     raise ProviderError("VISION_NOT_CONFIGURED")
                 if "image" not in request:
                     return self.result(correlation, "", need_image=True)
                 image = base64.b64decode(request["image"], validate=True)
                 data = extract_receipt(self.vision_provider, text, image)
-                try:
-                    prepared = self.finance.prepare(ctx, data)
-                except FinanceError as error:
-                    if data["type"] != "EXPENSE" or error.code not in {"WALLET_REQUIRED", "WALLET_UNAVAILABLE"}:
-                        raise
-                    wallets = self.finance.receipt_wallet_draft(ctx, data)
-                    choices = receipt_wallet_text(wallets, message, wallet_command)
-                    if error.code == "WALLET_UNAVAILABLE":
-                        choices = f"{error.user_message}\n{choices}"
-                    return self.result(correlation, choices)
-                return self.result(correlation, pending_reply(prepared))
+                return self.result(correlation, self.prepare_with_wallet_choice(ctx, data, photo=True))
+            replied_to = request.get("reply_to_bot_text")
+            prompt = isinstance(replied_to, str) and EDIT_PROMPT.fullmatch(replied_to)
+            if prompt:
+                if not text:
+                    raise FinanceError("INVALID_INPUT", "Balas dengan nilai baru.")
+                if text.split(maxsplit=1)[0] not in COMMANDS:
+                    return self.result(correlation, pending_reply(self.finance.apply_edit_prompt(ctx, prompt[1], text)))
             return self.result(correlation, self.text(ctx, text))
         except FinanceError as error:
             return self.result(correlation, error.user_message, error.code)
@@ -205,24 +238,103 @@ class Telegram:
         data = {"need_image": need_image}
         if isinstance(message, PendingReply):
             data["callback_data"] = message.callback_data
+            data["cancel_callback_data"] = message.cancel_callback_data
+            data["inline_keyboard"] = [[
+                button("Konfirmasi", message.callback_data),
+                button("Batal", message.cancel_callback_data),
+                button("Edit", "fe:" + message.cancel_callback_data.removeprefix("fb:")),
+            ]]
+            message = message.message
+        elif isinstance(message, WalletChoiceReply):
+            data["wallet_buttons"] = message.buttons
+            message = message.message
+        elif isinstance(message, KeyboardReply):
+            if message.rows:
+                data["inline_keyboard"] = message.rows
+            if message.force_reply:
+                data["force_reply"] = True
             message = message.message
         return {"ok": error is None, "data": data,
                 "error_code": error, "user_message": message, "correlation_id": correlation}
 
-    def confirm_callback(self, ctx, data):
+    def callback(self, ctx, data):
+        if data == "fn:catat":
+            return self.record_prompt(ctx)
+        if isinstance(data, str) and data.startswith(("fe:", "fr:", "ff:")):
+            return self.change_callback(ctx, data)
+        if isinstance(data, str) and data.startswith("fb:"):
+            match = re.fullmatch(r"fb:([A-Za-z0-9_-]{22})", data)
+            if not match:
+                raise FinanceError("INVALID_CANCEL", "Tombol batal tidak valid.")
+            return self.cancel(ctx, expand_uuid(match[1]))
+        if isinstance(data, str) and data.startswith("fw:"):
+            match = re.fullmatch(r"fw:([1-9][0-9]{0,18}):([A-Z_]{1,32})", data)
+            if not match or int(match[1]) > MAX_ID:
+                raise FinanceError("INVALID_WALLET_CHOICE", "Tombol pilihan dompet tidak valid.")
+            message_id, wallet = match.groups()
+            return self.select_wallet(ctx, int(message_id), wallet)
         match = isinstance(data, str) and re.fullmatch(r"fc:([A-Za-z0-9_-]{22}):([A-Za-z0-9_-]{32})", data)
         if not match:
             raise FinanceError("INVALID_TOKEN", "Tombol konfirmasi tidak valid.")
         compact_id, token = match.groups()
-        pending_id = str(UUID(bytes=base64.urlsafe_b64decode(compact_id + "==")))
-        return self.confirm(ctx, pending_id, token)
+        return self.confirm(ctx, expand_uuid(compact_id), token)
+
+    @staticmethod
+    def record_prompt(ctx):
+        group_hint = "\nDi grup, sebut bot dalam pesan atau caption foto." if ctx.chat_type == "group" else ""
+        return "Kirim rincian transaksi, misalnya “jajan keluarga 15rb”, atau kirim foto struk." + group_hint
+
+    def change_callback(self, ctx, data):
+        menu = re.fullmatch(r"f([er]):([A-Za-z0-9_-]{22})", data)
+        if menu:
+            mode, compact_id = menu.groups()
+            target = self.finance.get_change_target(ctx, expand_uuid(compact_id), correction=mode == "r")
+            fields = [button(label, f"ff:{mode}:{compact_id}:{field}") for field, label in EDIT_FIELDS.items()
+                      if field != "category" or target["type"] != "TRANSFER"]
+            return KeyboardReply(f"Pilih bagian yang ingin diubah · {target['id'][:8]} · {rupiah(target['amount'])}",
+                                 [fields])
+        choice = re.fullmatch(r"ff:([er]):([A-Za-z0-9_-]{22}):(amount|category|note)", data)
+        if not choice:
+            raise FinanceError("INVALID_CHANGE", "Tombol perubahan tidak valid.")
+        mode, compact_id, field = choice.groups()
+        target_id = expand_uuid(compact_id)
+        correction = mode == "r"
+        if field == "category":
+            target = self.finance.get_change_target(ctx, target_id, correction=correction)
+            labels = [item["label"] for item in self.finance.categories(ctx) if item["kind"] == target["type"]]
+            instruction = "dengan kategori baru.\nPilihan: " + ", ".join(labels)
+        elif field == "amount":
+            instruction = "dengan nominal baru, misalnya 15rb."
+        else:
+            instruction = "dengan catatan baru."
+        reference = self.finance.create_edit_prompt(ctx, target_id, correction=correction, field=field)
+        return KeyboardReply(f"Balas pesan ini {instruction}\nBerlaku 15 menit.\nKode balasan: {reference}",
+                             force_reply=True)
 
     def confirm(self, ctx, pending_id, token):
         return "Transaksi tercatat\n" + description(self.finance.confirm(ctx, pending_id, token))
 
+    def cancel(self, ctx, pending_id):
+        self.finance.cancel(ctx, pending_id)
+        return "Transaksi pending dibatalkan."
+
+    def select_wallet(self, ctx, message_id, wallet):
+        return pending_reply(self.finance.select_wallet(ctx, message_id, wallet))
+
+    def prepare_with_wallet_choice(self, ctx, data, *, photo=False):
+        try:
+            return pending_reply(self.finance.prepare(ctx, data))
+        except FinanceError as error:
+            if (error.code not in {"WALLET_REQUIRED", "WALLET_UNAVAILABLE"}
+                    or str(data.get("type")).strip().upper() != "EXPENSE"):
+                raise
+            wallets = self.finance.wallet_draft(ctx, data)
+            notice = f"{error.user_message}\n" if error.code == "WALLET_UNAVAILABLE" else ""
+            return wallet_choice_reply(wallets, ctx.message_id, photo=photo, notice=notice)
+
     def text(self, ctx, text):
         if not text:
-            return HELP
+            return help_reply()
         fields = text.split(maxsplit=1)
         command = fields[0]
         args = fields[1] if len(fields) > 1 else ""
@@ -231,27 +343,31 @@ class Telegram:
         if expense:
             if expense["amount"] is None:
                 return "Kirim foto struk dengan caption ini, atau tambahkan nominal dalam pesan teks."
-            return pending_reply(self.finance.prepare(ctx, expense))
+            return self.prepare_with_wallet_choice(ctx, expense)
         if command == "/konfirmasi":
             tokens = args.split()
             if len(tokens) != 2:
                 return "Ketuk tombol Konfirmasi di bawah ringkasan transaksi."
             return self.confirm(ctx, *tokens)
         if command == "/batal":
-            self.finance.cancel(ctx, args)
-            return "Transaksi pending dibatalkan."
+            return self.cancel(ctx, args)
         if command in {"/ubah", "/edit"}:
             pending, _, raw = args.partition(" ")
+            if not raw.strip():
+                if command == "/ubah":
+                    return "Buka /terakhir dan ketuk Koreksi, atau kirim /ubah <ID> <JSON perubahan>."
+                return "Ketuk Edit di ringkasan, atau kirim /edit <ID> <JSON perubahan>."
             edit = self.finance.prepare_correction if command == "/ubah" else self.finance.edit_pending
             return pending_reply(edit(ctx, pending, edit_data(raw)))
         if command == "/catat":
-            return pending_reply(self.finance.prepare(ctx, untrusted_data(json.loads(args))))
+            if not args:
+                return self.record_prompt(ctx)
+            return self.prepare_with_wallet_choice(ctx, untrusted_data(json.loads(args)))
         if command == "/pilihdompet":
-            photo_message, _, wallet = args.partition(" ")
-            if not re.fullmatch(r"[0-9]{1,19}", photo_message) or not wallet.strip():
-                return "Gunakan perintah /pilihdompet dari balasan untuk foto struk."
-            result = self.finance.select_receipt_wallet(ctx, int(photo_message), wallet)
-            return pending_reply(result)
+            message_id, _, wallet = args.partition(" ")
+            if not re.fullmatch(r"[0-9]{1,19}", message_id) or not wallet.strip():
+                return "Ketuk tombol dompet pada balasan bot."
+            return self.select_wallet(ctx, int(message_id), wallet)
         if command == "/dompet":
             return json.dumps(self.finance.wallets(ctx), ensure_ascii=False)
         if command == "/kategori":
@@ -261,10 +377,13 @@ class Telegram:
         if command == "/terakhir":
             return self.recent(ctx, args or None)
         if command.startswith("/"):
-            return HELP
+            return help_reply()
         existing = self.finance.replay_prepare(ctx)
         if existing is not None:
             return pending_reply(existing)
+        wallets = self.finance.wallet_draft(ctx)
+        if wallets:
+            return wallet_choice_reply(wallets, ctx.message_id)
         if self.text_provider is None:
             return "Interpretasi teks belum dikonfigurasi. " + HELP
         catalog = {"wallets": self.finance.wallets(ctx), "categories": self.finance.categories(ctx),
@@ -274,7 +393,7 @@ class Telegram:
         intent = decision.get("intent")
         if intent == "prepare":
             data = untrusted_data(decision.get("data"))
-            return pending_reply(self.finance.prepare(ctx, data))
+            return self.prepare_with_wallet_choice(ctx, data)
         if intent in ("report", "recent"):
             scope = decision.get("wallet_scope")
             month = decision.get("month")
@@ -284,12 +403,15 @@ class Telegram:
             if intent == "report":
                 return report_text(self.finance.report(ctx, scope, month, category))
             return self.recent(ctx, scope)
-        return HELP
+        return help_reply()
 
     def recent(self, ctx, scope):
         entries = self.finance.recent(ctx, scope)
         if not entries:
             return "Belum ada transaksi tercatat pada cakupan ini."
-        return "\n".join(f"{item['id']} · {item['date']} · {KINDS[item['type']]} · "
-                         f"{item['wallet_label'] or item['from_wallet_label'] + ' → ' + item['to_wallet_label']} · "
-                         f"{rupiah(item['amount'])}" for item in entries)
+        message = "\n".join(f"{item['id']} · {item['date']} · {KINDS[item['type']]} · "
+                            f"{item['wallet_label'] or item['from_wallet_label'] + ' → ' + item['to_wallet_label']} · "
+                            f"{rupiah(item['amount'])}" for item in entries)
+        rows = [[button(f"Koreksi {item['id'][:8]}", "fr:" + compact_uuid(item["id"]))]
+                for item in entries if item["can_correct"]]
+        return KeyboardReply(message, rows)

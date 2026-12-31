@@ -5,6 +5,8 @@ import sqlite3
 from tempfile import TemporaryDirectory
 from threading import Barrier
 import unittest
+from unittest.mock import patch
+from uuid import UUID, uuid4
 
 from familyos.db import Database
 from familyos.finance import Context, Finance, FinanceError, parse_amount, parse_date
@@ -76,7 +78,7 @@ class FinanceTests(unittest.TestCase):
         with self.db.connect() as connection:
             self.assertEqual(connection.execute("PRAGMA foreign_keys").fetchone()[0], 1)
             self.assertEqual(connection.execute("PRAGMA integrity_check").fetchone()[0], "ok")
-            self.assertEqual(connection.execute("SELECT COUNT(*) FROM schema_migrations").fetchone()[0], 2)
+            self.assertEqual(connection.execute("SELECT COUNT(*) FROM schema_migrations").fetchone()[0], 3)
             self.assertEqual(connection.execute("SELECT COUNT(*) FROM wallets").fetchone()[0], 3)
             self.assertEqual(connection.execute("SELECT COUNT(*) FROM users").fetchone()[0], 2)
         self.assertEqual(self.path.stat().st_mode & 0o777, 0o600)
@@ -197,6 +199,12 @@ class FinanceTests(unittest.TestCase):
             [10_000, 20_000, 40_000],
         )
         self.assertEqual(
+            {row["amount"]: row["can_correct"] for row in self.finance.recent(self.ctx(actor=WIFE))},
+            {10_000: False, 20_000: True, 40_000: False},
+        )
+        self.assertTrue(self.finance.recent(self.ctx(chat=GROUP))[0]["can_correct"])
+        self.assertFalse(self.finance.recent(self.ctx(actor=WIFE, chat=GROUP))[0]["can_correct"])
+        self.assertEqual(
             [wallet["code"] for wallet in self.finance.wallets(self.ctx(chat=GROUP))],
             [WALLETS[2]],
         )
@@ -260,7 +268,7 @@ class FinanceTests(unittest.TestCase):
     def test_correction_keeps_revisions_and_rejects_stale_confirmation(self):
         original = self.confirm(self.ctx(2), self.finance.prepare(self.ctx(), self.expense()))
         identifier = original["id"]
-        one = self.finance.prepare_correction(self.ctx(3), identifier, {"amount": "80rb"})
+        one = self.finance.prepare_correction(self.ctx(3), identifier[:8], {"amount": "80rb"})
         two = self.finance.prepare_correction(self.ctx(4), identifier, {"amount": "81rb"})
         self.assertEqual(self.finance.report(self.ctx())["expense"], 78_000)
         confirmed = self.confirm(self.ctx(5), one)
@@ -281,6 +289,56 @@ class FinanceTests(unittest.TestCase):
             self.assertEqual(revisions[0]["superseded_by"], confirmed["id"])
             audit = connection.execute("SELECT action FROM audit_logs WHERE entity_id = ?", (identifier,))
             self.assertEqual({row["action"] for row in audit}, {"PREPARE", "CONFIRM", "SUPERSEDE"})
+
+    def test_edit_short_id_is_scoped_and_rejects_ambiguity(self):
+        identifiers = [UUID(f"deadbeef-5555-4333-8111-{index:012x}") for index in range(3)]
+        with patch("familyos.finance.uuid4", side_effect=[value for item in identifiers for value in (item, uuid4())]):
+            self.finance.prepare(self.ctx(1), self.expense())
+            self.finance.prepare(self.ctx(2), self.expense())
+            self.finance.prepare(self.ctx(1, chat=GROUP), self.expense(WALLETS[2]))
+        with self.assertRaises(FinanceError) as ambiguous:
+            self.finance.edit_pending(self.ctx(3), "deadbeef", {"amount": "11rb"})
+        self.assertEqual(ambiguous.exception.code, "AMBIGUOUS_TRANSACTION_ID")
+        revised = self.finance.edit_pending(self.ctx(3), str(identifiers[0]), {"amount": "11rb"})
+        self.assertEqual(revised["summary"]["amount"], 11_000)
+        revised = self.finance.edit_pending(self.ctx(4, chat=GROUP), "DEADBEEF", {"amount": "12rb"})
+        self.assertEqual(revised["summary"]["amount"], 12_000)
+
+    def test_edit_prompt_rejects_foreign_and_invalid_replies_and_consumes_once(self):
+        original = self.finance.prepare(self.ctx(1, chat=GROUP), self.expense(WALLETS[2]))
+        original_id = original["pending_id"]
+        prompt = self.finance.create_edit_prompt(self.ctx(2, chat=GROUP), original_id, correction=False, field="amount")
+        self.assertRegex(prompt, r"^[0-9a-f]{32}$")
+        for other in (self.ctx(3, actor=WIFE, chat=GROUP), self.ctx(3, chat=OTHER_GROUP)):
+            with self.subTest(other=other), self.assertRaises(FinanceError) as foreign:
+                self.finance.apply_edit_prompt(other, prompt, "90rb")
+            self.assertEqual(foreign.exception.code, "EDIT_PROMPT_EXPIRED")
+        reply = self.ctx(3, chat=GROUP)
+        with self.assertRaises(FinanceError) as invalid:
+            self.finance.apply_edit_prompt(reply, prompt, "salah")
+        self.assertEqual(invalid.exception.code, "INVALID_AMOUNT")
+        self.finance = Finance(Database(self.path), lambda: self.now)
+        revised = self.finance.apply_edit_prompt(self.ctx(4, chat=GROUP), prompt, "90rb")
+        self.assertEqual(self.finance.apply_edit_prompt(self.ctx(4, chat=GROUP), prompt, "97rb"), revised)
+        self.assertEqual(revised["summary"]["amount"], 90_000)
+        self.assertEqual(self.finance.report(self.ctx(chat=GROUP))["expense"], 0)
+        with self.assertRaises(FinanceError) as consumed:
+            self.finance.apply_edit_prompt(self.ctx(5, chat=GROUP), prompt, "97rb")
+        self.assertEqual(consumed.exception.code, "EDIT_PROMPT_USED")
+        self.assertEqual(self.confirm(self.ctx(6, chat=GROUP), revised)["amount"], 90_000)
+
+    def test_correction_prompt_expires_and_requires_confirmation(self):
+        original = self.confirm(self.ctx(2), self.finance.prepare(self.ctx(1), self.expense()))
+        original_id = original["id"]
+        prompt = self.finance.create_edit_prompt(self.ctx(3), original_id, correction=True, field="category")
+        self.now += timedelta(minutes=15)
+        with self.assertRaises(FinanceError) as expired:
+            self.finance.apply_edit_prompt(self.ctx(4), prompt, "Makan dan minum")
+        self.assertEqual(expired.exception.code, "EDIT_PROMPT_EXPIRED")
+        prompt = self.finance.create_edit_prompt(self.ctx(5), original_id, correction=True, field="category")
+        revised = self.finance.apply_edit_prompt(self.ctx(6), prompt, "Makan dan minum")
+        self.assertEqual(self.finance.recent(self.ctx())[0]["category"], "OTHER_EXPENSE")
+        self.assertEqual(self.confirm(self.ctx(7), revised)["category"], "FOOD")
 
 
 if __name__ == "__main__":

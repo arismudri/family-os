@@ -55,6 +55,11 @@ Ambil penawaran konfigurasi bulanan dan perpanjangan untuk paket yang dipilih. V
 | Struk | Chat Completions dan Responses menerima byte pada adapter vision yang terpisah. Validasi integer IDR, kuantitas desimal, komponen total, dan peringatan per baris sebelum konfirmasi. Foto diproses di memori. Bukti transfer perlu arah dan dompet eksplisit. |
 | Koreksi dan operasional | Revisi membuat transaksi baru, mempertahankan riwayat lama, dan memperbarui laporan setelah konfirmasi. Drill GnuPG lokal memverifikasi snapshot SQLite, retensi, serta pemulihan ke database baru. Unit systemd dan prosedur offsite tersedia di [runbook](RUNBOOK.md). |
 
+Pada alur Edit dan Koreksi, kolom balasan terbuka otomatis di DM. Di grup,
+pengguna membalas pesan bot melalui fitur Reply agar kolom balasan tidak
+terbuka untuk semua anggota. Balasan terikat pada pengirim, chat, transaksi,
+dan kolom yang dipilih, dengan masa berlaku 15 menit.
+
 Keputusan privasi default membatasi grup ke transaksi kas bersama yang berasal
 dari grup tersebut. Dalam DM, seorang pengguna dapat melihat dompet sendiri,
 kas bersama dari grup yang diizinkan, dan transaksi kas bersama dari DM-nya

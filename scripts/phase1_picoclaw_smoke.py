@@ -15,7 +15,7 @@ import time
 from http.server import ThreadingHTTPServer
 from pathlib import Path
 
-from phase0_picoclaw_probe import GROUP, PNG, MockHandler, message
+from phase0_picoclaw_probe import BOT, GROUP, PNG, MockHandler, message
 
 ROOT = Path(__file__).resolve().parents[1]
 TRANSACTION = {"type": "EXPENSE", "wallet": "HOUSEHOLD_SHARED", "category": "FOOD", "amount": "78rb"}
@@ -50,6 +50,10 @@ class FinanceMock(MockHandler):
                 }
             elif user == "buat identitas palsu":
                 output = {"intent": "prepare", "data": TRANSACTION | {"actor_id": 111}}
+            elif user == "jajan istri mie gacoan 15k":
+                output = {"intent": "prepare", "data": TRANSACTION | {
+                    "wallet": "WIFE_PERSONAL", "amount": "15k", "note": "mie gacoan",
+                }}
             else:
                 output = {"intent": "prepare", "data": TRANSACTION | {"note": user}}
             self.send({"choices": [{"message": {"content": json.dumps(output)}}],
@@ -99,30 +103,48 @@ def run(binary, root, server):
         return reply
 
     def button(reply):
-        [[confirm]] = reply["reply_markup"]["inline_keyboard"]
+        [[confirm, cancel, edit]] = reply["reply_markup"]["inline_keyboard"]
         assert confirm["text"] == "Konfirmasi" and "/konfirmasi" not in reply["text"]
+        assert cancel["text"] == "Batal" and len(cancel["callback_data"].encode("ascii")) <= 64
+        assert edit["text"] == "Edit" and len(edit["callback_data"].encode("ascii")) <= 64
         data = confirm["callback_data"]
         assert len(data.encode("ascii")) <= 64 and data.rsplit(":", 1)[-1] not in reply["text"]
         return data
 
-    def click(number, actor, chat, data, *, success):
+    def click(number, actor, chat, data, *, success, action="confirm", message_id=None):
+        message_id = number if message_id is None else message_id
         update = {"callback_query": {
             "id": str(number), "from": {"id": actor, "first_name": "Probe User", "is_bot": False},
-            "message": {"message_id": number, "date": 1, "chat": chat},
+            "message": {"message_id": message_id, "date": 1, "chat": chat},
             "chat_instance": "synthetic", "data": data,
         }}
         server.updates.put(update | {"update_id": next(sequence)})
         answer = server.answers.get(timeout=10)
         assert answer["callback_query_id"] == str(number), answer
         if success:
-            assert answer["text"] == "Transaksi tercatat." and not answer.get("show_alert"), answer
+            expected_answer, expected_reply = {
+                "confirm": ("Transaksi tercatat.", "Transaksi tercatat"),
+                "cancel": ("Transaksi dibatalkan.", "dibatalkan"),
+                "wallet": ("", "Periksa ringkasan"),
+                "record": ("", "kirim foto struk"),
+                "fields": ("", "Pilih bagian yang ingin diubah"),
+                "prompt": ("", "Balas pesan ini"),
+            }[action]
+            assert answer.get("text", "") == expected_answer and not answer.get("show_alert"), answer
             reply = server.replies.get(timeout=10)
-            assert reply["chat_id"] == chat["id"] and "Transaksi tercatat" in reply["text"], reply
-            edit = server.edits.get(timeout=10)
-            assert edit["chat_id"] == chat["id"] and edit["message_id"] == number, edit
+            assert reply["chat_id"] == chat["id"] and expected_reply in reply["text"], reply
+            if action in {"confirm", "cancel", "wallet"}:
+                edit = server.edits.get(timeout=10)
+                assert edit["chat_id"] == chat["id"] and edit["message_id"] == message_id, edit
+            return reply
         else:
             assert answer.get("show_alert") and answer.get("text"), answer
             assert server.replies.empty() and server.edits.empty()
+
+    def reply_to_prompt(number, actor, prompt, value, *, group_chat=False):
+        original = {"message_id": 100, "date": 1, "from": BOT, "text": prompt["text"],
+                    "chat": GROUP if group_chat else {"id": actor, "type": "private"}}
+        return message(number, actor, value, group_chat, reply_to_message=original)
 
     def assert_quiet(update):
         requests = server.chats.qsize()
@@ -173,18 +195,58 @@ def run(binary, root, server):
             assert_quiet(message(14, 111, confirm, forward_origin={
                 "type": "hidden_user", "date": 1, "sender_user_name": "Uji",
             }))
+            help_reply = exchange(message(30, 111, "/help"), 111, "Misalnya")
+            [[catat]] = help_reply["reply_markup"]["inline_keyboard"]
+            assert catat["text"] == "Catat"
+            click(31, 111, husband, catat["callback_data"], success=True, action="record")
             choices = exchange(message(15, 111, "", caption="/catat jajan istri", photo=[{
                 "file_id": "synthetic", "file_unique_id": "synthetic", "width": 1, "height": 1,
-            }]), 111, "/pilihdompet 15 HOUSEHOLD_SHARED")
-            assert "WIFE_PERSONAL" not in choices["text"] and "reply_markup" not in choices
-            photo = exchange(message(16, 111, "/pilihdompet 15 HOUSEHOLD_SHARED"),
-                             111, "Pengeluaran · Kas bersama")
-            assert "Sembako" in photo["text"]
+            }]), 111, "Pilih dompet")
+            assert "/pilihdompet" not in choices["text"]
+            [[husband_choice], [shared_choice]] = choices["reply_markup"]["inline_keyboard"]
+            assert husband_choice["text"] == "Dompet suami" and shared_choice["text"] == "Kas bersama"
+            wallet_data = shared_choice["callback_data"]
+            click(15, 111, GROUP, wallet_data, success=False, message_id=100)
+            photo = click(16, 111, husband, wallet_data, success=True, action="wallet", message_id=100)
+            assert "Pengeluaran · Kas bersama" in photo["text"] and "Sembako" in photo["text"]
             photo_confirm = button(photo)
             manual = exchange(message(17, 111, "/catat suami jajan teh botol sosro 4000"),
                               111, "Pengeluaran · Dompet suami · Rp4.000")
             assert "Catatan: teh botol sosro" in manual["text"]
-            button(manual)
+            manual_confirm = button(manual)
+            cancel_data = manual["reply_markup"]["inline_keyboard"][0][1]["callback_data"]
+            click(21, 222, wife, cancel_data, success=False, message_id=100)
+            click(22, 111, husband, cancel_data, success=True, action="cancel", message_id=100)
+            click(23, 111, husband, manual_confirm, success=False, message_id=100)
+            text_choices = exchange(message(18, 111, "jajan istri mie gacoan 15k"), 111, "Pilih dompet")
+            [[husband_choice], [shared_choice]] = text_choices["reply_markup"]["inline_keyboard"]
+            assert husband_choice["text"] == "Dompet suami" and shared_choice["text"] == "Kas bersama"
+            text_pending = click(19, 111, husband, shared_choice["callback_data"],
+                                 success=True, action="wallet", message_id=100)
+            assert "Kas bersama · Rp15.000" in text_pending["text"]
+            assert "Catatan: mie gacoan" in text_pending["text"]
+            button(text_pending)
+            edit_data = text_pending["reply_markup"]["inline_keyboard"][0][2]["callback_data"]
+            fields = click(32, 111, husband, edit_data, success=True, action="fields")
+            [[_, _, note]] = fields["reply_markup"]["inline_keyboard"]
+            prompt = click(33, 111, husband, note["callback_data"], success=True, action="prompt")
+            assert prompt["reply_markup"]["force_reply"] is True
+            text_edited = exchange(reply_to_prompt(34, 111, prompt, "Mie Gacoan keluarga"), 111,
+                                   "Catatan: Mie Gacoan keluarga")
+            text_confirm = button(text_edited)
+            click(20, 111, husband, text_confirm, success=True)
+            group_recent = exchange(group(35, 222, "/terakhir"), group_id, "Rp78.000")
+            [[correction]] = group_recent["reply_markup"]["inline_keyboard"]
+            assert correction["text"].startswith("Koreksi ")
+            fields = click(36, 222, GROUP, correction["callback_data"], success=True, action="fields")
+            [[amount, _, _]] = fields["reply_markup"]["inline_keyboard"]
+            prompt = click(37, 222, GROUP, amount["callback_data"], success=True, action="prompt")
+            corrected = exchange(reply_to_prompt(38, 222, prompt, "80rb", group_chat=True),
+                                 group_id, "Kas bersama · Rp80.000")
+            exchange(group(39, 222, "/terakhir"), group_id, "Rp78.000")
+            correction_confirm = button(corrected)
+            click(40, 222, GROUP, correction_confirm, success=True)
+            exchange(group(41, 222, "/terakhir"), group_id, "Rp80.000")
             assert server.media.is_set()
             status = Path(f"/proc/{child.pid}/status").read_text()
             rss = next(line.split(":", 1)[1].strip() for line in status.splitlines() if line.startswith("VmHWM:"))
@@ -198,18 +260,22 @@ def run(binary, root, server):
         finally:
             stop(child)
     with sqlite3.connect(database) as connection:
-        assert connection.execute("SELECT COUNT(*) FROM transactions WHERE status='CONFIRMED'").fetchone() == (3,)
-        assert connection.execute("SELECT COUNT(*) FROM audit_logs WHERE action='CONFIRM'").fetchone() == (3,)
-        assert connection.execute("SELECT SUM(amount) FROM transactions WHERE status='CONFIRMED'").fetchone() == (234000,)
+        assert connection.execute("SELECT COUNT(*) FROM transactions WHERE status='CONFIRMED'").fetchone() == (5,)
+        assert connection.execute("SELECT COUNT(*) FROM audit_logs WHERE action='CONFIRM'").fetchone() == (5,)
+        assert connection.execute("SELECT COUNT(*) FROM audit_logs WHERE action='CANCEL'").fetchone() == (2,)
+        assert connection.execute("SELECT amount FROM transactions WHERE status='CANCELLED' AND superseded_by IS NULL"
+                                  ).fetchone() == (4000,)
+        assert connection.execute("SELECT SUM(amount) FROM transactions WHERE status='CONFIRMED' AND superseded_by IS NULL"
+                                  ).fetchone() == (251000,)
         assert connection.execute("SELECT raw_name, unit_price, total, category_code FROM transaction_items").fetchone() == (
             "Beras", 40000, 80000, "GROCERIES",
         )
-        assert connection.execute("SELECT COUNT(*), SUM(input_tokens) FROM provider_usage").fetchone() == (4, 40)
+        assert connection.execute("SELECT COUNT(*), SUM(input_tokens) FROM provider_usage").fetchone() == (5, 50)
     calls = list(server.chats.queue)
-    assert len(calls) == 4
+    assert len(calls) == 5
     assert not any("/konfirmasi" in json.dumps(call["messages"][-1]) for call in calls)
     log = (root / "gateway.log").read_text()
-    secrets = (data.rsplit(":", 1)[-1] for data in (confirm, group_confirm, photo_confirm))
+    secrets = (data.rsplit(":", 1)[-1] for data in (confirm, group_confirm, photo_confirm, text_confirm))
     assert all(value not in log for value in ("beras DM suami", "Toko uji", "AAAAAAAAAAAA", *secrets))
     print("Smoke PicoClaw lulus: tombol di DM dan grup, akses ditolak, replay, foto, restart, dan penggunaan AI.")
     print(f"PicoClaw peak RSS lokal: {rss}. SQLite setelah smoke: {database.stat().st_size} byte.")

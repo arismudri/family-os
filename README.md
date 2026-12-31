@@ -45,26 +45,37 @@ poller per token bot. Hentikan gateway dengan `Ctrl+C`.
 
 - Kirim `Beli beras 5kg 78rb dari kas bersama` lewat DM, atau awali dengan mention
   bot di grup. Periksa ringkasan dan ketuk **Konfirmasi**. Bot mencatat transaksi
-  setelah pengirimnya mengetuk tombol di chat asal.
+  setelah pengirimnya mengetuk tombol di chat asal. Jika dompet pengeluaran
+  belum jelas atau tidak tersedia, ketuk salah satu tombol dompet dalam 15 menit
+  untuk membuka ringkasan.
 - Gunakan `/dompet`, `/kategori`, `/bulanini [kode dompet]`, atau
   `/terakhir [kode dompet]`. Di grup dengan Privacy Mode, tujukan perintah ke
   username bot, misalnya `/bulanini@nama_bot`.
 - Jika AI teks belum dikonfigurasi, gunakan
   `/catat {"type":"EXPENSE","wallet":"HOUSEHOLD_SHARED","category":"FOOD","amount":"78rb"}`.
+  Ketuk **Catat** di `/help` untuk melihat contoh pesan atau petunjuk mengirim
+  foto struk. Kamu juga bisa langsung mengirim rincian transaksi.
 - Kirim satu foto struk JPEG atau PNG sampai 4 MB saat vision aktif. Caption
   seperti `jajan suami`, `/catat belanja istri`, atau `beli keluarga` cukup.
   Bot mengenali ketiganya sebagai pengeluaran dari dompet suami, dompet istri,
   atau kas bersama sesuai caption. Untuk pencatatan lewat teks saja, tambahkan
   nominal, misalnya `beli keluarga 12rb`. Untuk menyertakan nama barang, gunakan
   format seperti `/catat suami jajan teh botol sosro 4000`.
-  Jika dompet belum jelas atau tidak tersedia di chat tersebut, pilih dengan perintah
-  `/pilihdompet` yang diberikan bot dalam 15 menit. Bot memakai hasil baca
-  foto yang sama untuk menampilkan ringkasan dan meminta konfirmasi transaksi.
+  Jika dompet belum jelas atau tidak tersedia di chat tersebut, ketuk salah satu
+  tombol dompet dalam 15 menit. Bot memakai hasil baca foto yang sama untuk
+  menampilkan ringkasan dengan tombol **Konfirmasi**.
   IDR dipakai jika mata uang tidak tertera. Item dikategorikan saat membaca foto.
   Item yang kurang jelas masuk Pengeluaran lainnya dan laporan memakai kategori
-  transaksi. Untuk memperbaiki ringkasan gunakan `/edit <ID pending> <JSON perubahan>`.
-  Gunakan `/ubah <ID transaksi> <JSON perubahan>` untuk merevisi transaksi
-  yang sudah tercatat. Keduanya menampilkan ringkasan baru dengan tombol **Konfirmasi**.
+  transaksi. Untuk memperbaiki ringkasan, ketuk **Edit**, pilih kolom, lalu
+  balas pesan bot dengan nilai baru dalam 15 menit. Di grup, gunakan fitur
+  **Reply** pada pesan yang meminta nilai baru.
+  Untuk membatalkan transaksi pending, ketuk **Batal** di samping **Konfirmasi**
+  atau kirim `/batal <ID pending>`.
+  Ketuk **Koreksi** pada riwayat `/terakhir` untuk merevisi transaksi yang
+  sudah tercatat. Catatan yang lama tetap berlaku sampai revisi dikonfirmasi.
+  Perintah `/edit <ID pending> <JSON perubahan>` dan
+  `/ubah <ID transaksi> <JSON perubahan>` menerima ID lengkap atau delapan
+  karakter pertama jika cocok dengan satu transaksi milikmu di chat itu.
 - Laporan dan riwayat mengikuti izin dompet dan chat. Grup hanya menampilkan
   transaksi kas bersama dari grup tersebut. DM menampilkan dompet pribadi
   pemilik dan transaksi kas bersama yang boleh dilihat.
