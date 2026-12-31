@@ -1,0 +1,45 @@
+{
+  "version": 3,
+  "agents": {
+    "defaults": {
+      "workspace": "/opt/familyos/picoclaw",
+      "model_name": "familyos-unused",
+      "restrict_to_workspace": true
+    }
+  },
+  "model_list": [
+    {
+      "model_name": "familyos-unused",
+      "model": "openai/familyos-unused",
+      "api_base": "http://127.0.0.1:9/v1",
+      "api_keys": ["unused"]
+    }
+  ],
+  "channel_list": {
+    "telegram": {
+      "enabled": true,
+      "type": "telegram",
+      "allow_from": ["111", "222"],
+      "group_trigger": {"mention_only": true},
+      "settings": {}
+    }
+  },
+  "tools": {
+    "mcp": {"enabled": false},
+    "exec": {"enabled": false},
+    "cron": {"enabled": false},
+    "read_file": {"enabled": false},
+    "write_file": {"enabled": false},
+    "edit_file": {"enabled": false},
+    "append_file": {"enabled": false},
+    "list_dir": {"enabled": false},
+    "spawn": {"enabled": false},
+    "subagent": {"enabled": false},
+    "web": {"enabled": false},
+    "web_fetch": {"enabled": false},
+    "message": {"enabled": false}
+  },
+  "gateway": {"host": "127.0.0.1", "port": 18790, "log_level": "warn"},
+  "heartbeat": {"enabled": false},
+  "evolution": {"enabled": false}
+}

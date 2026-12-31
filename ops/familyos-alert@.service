@@ -1,0 +1,7 @@
+[Unit]
+Description=Catat peringatan kegagalan FamilyOS
+
+[Service]
+Type=oneshot
+DynamicUser=true
+ExecStart=/usr/bin/logger -p daemon.err -t familyos-alert "%i gagal. Periksa systemd journal."

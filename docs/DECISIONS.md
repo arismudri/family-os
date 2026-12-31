@@ -44,3 +44,66 @@ Gunakan satu poller PicoClaw. Tambahkan penangan perintah konfirmasi pada jalur 
 ## Verifikasi VPS sebelum pembelian atau deploy
 
 Ambil penawaran konfigurasi bulanan dan perpanjangan untuk paket yang dipilih. Verifikasi 2 vCPU, 4 GB, minimal 20 GB SSD/NVMe, Ubuntu Server 24.04 LTS, total termasuk pajak di bawah atau sama dengan batas, kuota transfer, backup, dan dukungan. Pembelian dan deploy memerlukan izin terpisah.
+
+## Implementasi Phase 1
+
+| Area | Implementasi dan bukti lokal |
+| --- | --- |
+| Fondasi SQLite | Python 3.12 tanpa dependensi runtime eksternal, migrasi SQL, foreign key, WAL, seed dua pengguna dan tiga dompet. Tes domain memeriksa parser IDR, tanggal Indonesia, hak akses, migrasi, dan persistensi. |
+| Transaksi dan laporan | Satu operasi SQLite mencatat konfirmasi dan audit. Replay mengembalikan hasil yang sama. Laporan SQL memakai Asia/Jakarta, menghitung transaksi terkonfirmasi aktif, dan mengecualikan transfer internal dari pemasukan/pengeluaran gabungan. |
+| Ingress PicoClaw | Overlay pada checkout v0.3.1 commit `2cf030d2`. Handler Telegram tunggal memvalidasi tipe pesan dan membawa actor/chat/message dari original update ke subprocess Python lewat stdin privat. LLM menerima hanya permintaan ekstraksi terstruktur. Gateway MCP dinonaktifkan untuk profil Finance. Pemeriksaan kesehatan tool adapter melalui `python3 -m familyos health`. **Ini menggantikan rancangan penerusan actor/context melalui MCP di bagian Milestone 3 di atas.** |
+| Struk | Chat Completions dan Responses menerima byte pada adapter vision yang terpisah. Validasi integer IDR, kuantitas desimal, komponen total, dan peringatan per baris sebelum konfirmasi. Foto diproses di memori. Bukti transfer perlu arah dan dompet eksplisit. |
+| Koreksi dan operasional | Revisi membuat transaksi baru, mempertahankan riwayat lama, dan memperbarui laporan setelah konfirmasi. Drill GnuPG lokal memverifikasi snapshot SQLite, retensi, serta pemulihan ke database baru. Unit systemd dan prosedur offsite tersedia di [runbook](RUNBOOK.md). |
+
+Keputusan privasi default membatasi grup ke transaksi kas bersama yang berasal
+dari grup tersebut. Dalam DM, seorang pengguna dapat melihat dompet sendiri,
+kas bersama dari grup yang diizinkan, dan transaksi kas bersama dari DM-nya
+sendiri. Laporan gabungan mengikuti cakupan ini. Transfer dilakukan di DM
+antara dompet pribadi pemilik dan kas bersama agar kedua dompet dapat
+diotorisasi. Tanggal default mengikuti Asia/Jakarta. Bila kategori tidak disebut,
+aplikasi memilih kategori umum sesuai jenis. Dompet tetap memerlukan pilihan.
+
+Token berlaku 15 menit dan terikat pada aktor serta chat asal. SQLite menyimpan
+token pending untuk menampilkan ringkasan yang sama ketika sumber diulang,
+sementara verifikasi memakai hash. Salinan token dibersihkan saat dikonsumsi
+atau dibatalkan, serta pada pembuatan pending berikutnya setelah token
+kedaluwarsa. Backup terenkripsi melindungi snapshot yang memuat token aktif.
+
+Pada uji live dengan satu akun di DM, pemilik melaporkan pencatatan manual,
+konfirmasi, dua replay dengan ID yang sama, dan laporan Rp156.000 untuk dua
+pengeluaran Rp78.000 berhasil. Pemeriksaan SQLite menemukan dua sumber pesan
+yang berbeda dan satu audit konfirmasi untuk setiap transaksi. Uji ini
+memakai perintah manual tanpa provider AI.
+
+Pemilik juga memverifikasi privasi DM di grup serta mencatat transaksi grup
+Rp12.000. Laporan menampilkan Rp12.000 di grup dan Rp168.000 di DM.
+Pemeriksaan SQLite mengonfirmasi satu transaksi grup dan dua transaksi DM.
+
+Uji teks bebas live dengan Kenari `muse-ember-1-1` menyiapkan pengeluaran
+Rp15.000 dari kalimat biasa dan mencatatnya setelah konfirmasi. SQLite
+menyimpan satu panggilan dengan 535 token input dan 1.089 token output.
+Total pengeluaran yang terlihat di DM menjadi Rp183.000. Biaya aktual
+masih perlu dicocokkan dengan dashboard Kenari.
+
+Pemilik menguji foto ketika vision belum dikonfigurasi dan menerima pesan
+fallback yang sesuai. Pemeriksaan SQLite menunjukkan total tetap Rp183.000.
+
+Uji live dengan akun kedua, verifikasi provider vision dengan kredensial asli, harga dan pemakaian AI,
+mount offsite, pengoperasian systemd di host target, total biaya awal dan
+perpanjangan VPS, dan pengukuran VM target tetap terbuka. Tarif per komponen
+VPSMurah yang diakses kembali menghasilkan estimasi Rp55.000 untuk 2 vCPU,
+RAM 4 GB, dan NVMe 20 GB. Harga checkout, pajak, bandwidth, backup dan
+dukungan masih perlu diperiksa. SumoPod menampilkan harga perpanjangan di
+dashboard. [VPSMurah](https://www.vpsmurah.co.id/harga/) · [Panduan perpanjangan SumoPod](https://docs.sumopod.com/guides/vps/renew-and-auto-renew)
+
+Verifikasi lokal yang dijalankan pada Ubuntu 24.04.5:
+
+- `scripts/smoke_test.sh /tmp/picoclaw-familyos` lulus 19 tes Python dan
+  smoke test satu poller. Bot API dan AI tiruan menguji dua DM, grup, aktor
+  atau chat yang salah, replay, data struk, serta konfirmasi setelah restart.
+  Peak RSS proses PicoClaw sekitar 34 MB dan database fixture 155.648 byte.
+- `scripts/backup_drill.sh` lulus snapshot terenkripsi, retensi, restore ke
+  path baru, dan verifikasi baris transaksi serta status token.
+- `uv lock --check --offline` dan `git diff --check` lulus.
+  `systemd-analyze verify` lulus pada salinan unit dengan path biner lokal,
+  tanpa memasang atau menjalankan unit.

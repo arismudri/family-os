@@ -1,0 +1,233 @@
+// This file is added to PicoClaw's telegram package by scripts/build_picoclaw.py.
+package telegram
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"log"
+	"net/http"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/mymmrac/telego"
+	"github.com/sipeed/picoclaw/pkg/bus"
+	"github.com/sipeed/picoclaw/pkg/commands"
+	"github.com/sipeed/picoclaw/pkg/identity"
+)
+
+const familyOSImageLimit = 4 * 1024 * 1024
+
+type familyOSEvent struct {
+	ActorID     int64  `json:"actor_id"`
+	ChatID      int64  `json:"chat_id"`
+	ChatType    string `json:"chat_type"`
+	MessageID   int    `json:"message_id"`
+	Text        string `json:"text"`
+	BotUsername string `json:"bot_username"`
+	Photo       bool   `json:"photo"`
+	Image       []byte `json:"image,omitempty"`
+}
+
+type familyOSReply struct {
+	Message string `json:"user_message"`
+	Data    struct {
+		NeedImage bool `json:"need_image"`
+	} `json:"data"`
+}
+
+var familyOSSlots = make(chan struct{}, 4)
+
+var familyOSCommands = []commands.Definition{
+	{Name: "help", Description: "Lihat cara mencatat transaksi"},
+	{Name: "konfirmasi", Description: "Konfirmasi transaksi setelah meninjau ringkasan"},
+	{Name: "catat", Description: "Siapkan transaksi secara manual"},
+	{Name: "dompet", Description: "Lihat dompet yang tersedia"},
+	{Name: "kategori", Description: "Lihat kategori"},
+	{Name: "bulanini", Description: "Lihat laporan bulan ini"},
+	{Name: "terakhir", Description: "Lihat transaksi terakhir"},
+	{Name: "edit", Description: "Ubah transaksi pending"},
+	{Name: "ubah", Description: "Ajukan revisi transaksi tercatat"},
+	{Name: "batal", Description: "Batalkan transaksi pending"},
+}
+
+func (c *TelegramChannel) registerFamilyOSCommands(ctx context.Context, defs []commands.Definition) error {
+	menu := make([]telego.BotCommand, 0, len(defs))
+	for _, def := range defs {
+		menu = append(menu, telego.BotCommand{Command: def.Name, Description: def.Description})
+	}
+	if err := c.bot.SetMyCommands(ctx, &telego.SetMyCommandsParams{Commands: menu}); err != nil {
+		return errors.New("Telegram command registration unavailable")
+	}
+	return nil
+}
+
+// This handler owns the Telegram ingress in the FamilyOS build.
+func (c *TelegramChannel) handleFamilyOS(ctx context.Context, message *telego.Message) error {
+	user := message.From
+	if user == nil || user.IsBot || message.SenderChat != nil || message.ViaBot != nil ||
+		message.ForwardOrigin != nil || message.Chat.IsForum || message.IsAutomaticForward {
+		return nil
+	}
+	platformID := strconv.FormatInt(user.ID, 10)
+	if !c.IsAllowedSender(bus.SenderInfo{
+		Platform: "telegram", PlatformID: platformID, CanonicalID: identity.BuildCanonicalID("telegram", platformID),
+	}) {
+		return nil
+	}
+	text := strings.TrimSpace(message.Text)
+	photo := len(message.Photo) > 0
+	if photo {
+		text = strings.TrimSpace(message.Caption)
+	}
+	if !photo && text == "" {
+		return nil
+	}
+	if message.Chat.Type != "private" && !c.isBotMentioned(message) {
+		return nil
+	}
+	// Strip an explicit target from commands only if it names this bot.
+	if fields := strings.Fields(text); len(fields) > 0 && strings.HasPrefix(fields[0], "/") {
+		command, target, qualified := strings.Cut(fields[0], "@")
+		if qualified {
+			if !strings.EqualFold(target, c.bot.Username()) {
+				return nil
+			}
+			text = command + text[len(fields[0]):]
+		}
+	} else if c.isBotMentioned(message) {
+		mention := "@" + c.bot.Username()
+		parts := strings.Fields(text)
+		kept := parts[:0]
+		for _, part := range parts {
+			if !strings.EqualFold(part, mention) {
+				kept = append(kept, part)
+			}
+		}
+		text = strings.Join(kept, " ")
+	}
+	// A group mention before a command may still qualify the command explicitly.
+	if strings.HasPrefix(text, "/") && strings.Contains(strings.Fields(text)[0], "@") {
+		return nil
+	}
+
+	ctx, cancel := context.WithTimeout(ctx, 45*time.Second)
+	defer cancel()
+	select {
+	case familyOSSlots <- struct{}{}:
+		defer func() { <-familyOSSlots }()
+	case <-ctx.Done():
+		return nil
+	}
+	event := familyOSEvent{
+		ActorID: user.ID, ChatID: message.Chat.ID, ChatType: message.Chat.Type,
+		MessageID: message.MessageID, Text: text, Photo: photo, BotUsername: c.bot.Username(),
+	}
+	reply, ok := invokeFamilyOS(ctx, event)
+	if ok && reply.Data.NeedImage && photo {
+		if message.MediaGroupID != "" {
+			reply.Message = "Kirim satu foto struk per pesan."
+		} else {
+			event.Image = c.familyOSPhoto(ctx, message.Photo[len(message.Photo)-1].FileID)
+			if len(event.Image) == 0 {
+				reply.Message = "Foto gagal dimuat. Kirim satu foto hingga 4 MB atau gunakan teks."
+			} else {
+				reply, ok = invokeFamilyOS(ctx, event)
+			}
+		}
+	}
+	if !ok {
+		log.Print("familyos: adapter unavailable")
+		return nil
+	}
+	for _, part := range familyOSParts(reply.Message) {
+		_, err := c.bot.SendMessage(ctx, &telego.SendMessageParams{
+			ChatID: telego.ChatID{ID: message.Chat.ID}, Text: part,
+			LinkPreviewOptions: &telego.LinkPreviewOptions{IsDisabled: true},
+		})
+		if err != nil {
+			log.Print("familyos: Telegram reply failed")
+			return nil
+		}
+	}
+	return nil
+}
+
+func invokeFamilyOS(ctx context.Context, event familyOSEvent) (familyOSReply, bool) {
+	var reply familyOSReply
+	executable := os.Getenv("FAMILYOS_PYTHON")
+	if !filepath.IsAbs(executable) {
+		return reply, false
+	}
+	data, err := json.Marshal(event)
+	if err != nil {
+		return reply, false
+	}
+	cmd := exec.CommandContext(ctx, executable, "-m", "familyos", "telegram")
+	cmd.Stdin = bytes.NewReader(data)
+	for _, entry := range os.Environ() {
+		name, _, _ := strings.Cut(entry, "=")
+		if strings.HasPrefix(name, "FAMILYOS_") || strings.HasPrefix(name, "AI_") ||
+			strings.HasPrefix(name, "VISION_") || name == "SSL_CERT_FILE" || name == "SSL_CERT_DIR" {
+			cmd.Env = append(cmd.Env, entry)
+		}
+	}
+	output, err := cmd.Output()
+	if err != nil || len(output) > 256*1024 || json.Unmarshal(output, &reply) != nil {
+		return reply, false
+	}
+	return reply, true
+}
+
+func (c *TelegramChannel) familyOSPhoto(ctx context.Context, id string) []byte {
+	file, err := c.bot.GetFile(ctx, &telego.GetFileParams{FileID: id})
+	if err != nil || file.FilePath == "" || file.FileSize > familyOSImageLimit {
+		return nil
+	}
+	request, err := http.NewRequestWithContext(ctx, http.MethodGet, c.bot.FileDownloadURL(file.FilePath), nil)
+	if err != nil {
+		return nil
+	}
+	client := &http.Client{
+		Timeout: 10 * time.Second,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+	response, err := client.Do(request)
+	if err != nil {
+		return nil
+	}
+	defer response.Body.Close()
+	if response.StatusCode != http.StatusOK || response.ContentLength > familyOSImageLimit {
+		return nil
+	}
+	image, err := io.ReadAll(io.LimitReader(response.Body, familyOSImageLimit+1))
+	if err != nil || len(image) > familyOSImageLimit {
+		return nil
+	}
+	return image
+}
+
+func familyOSParts(text string) []string {
+	// Leave room for UTF-16 surrogate pairs in Telegram's limit.
+	var parts []string
+	for runes := []rune(text); len(runes) > 0; {
+		end := min(len(runes), 1800)
+		for i := end - 1; end < len(runes) && i >= end/2; i-- {
+			if runes[i] == '\n' {
+				end = i + 1
+				break
+			}
+		}
+		parts = append(parts, string(runes[:end]))
+		runes = runes[end:]
+	}
+	return parts
+}

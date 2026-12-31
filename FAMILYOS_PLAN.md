@@ -1,6 +1,6 @@
 # FamilyOS — Implementation Plan
 
-> **Status:** Approved direction / implementation not started  
+> **Status:** Phase 1 diimplementasikan dan diuji lokal. Verifikasi live masih terbuka.<br>
 > **Created:** 2026-12-29  
 > **Audience:** Codex (implementation agent) and project owner  
 > **Language:** Bahasa Indonesia for user-facing messages and documentation; English for identifiers/code.  
@@ -256,8 +256,8 @@ Keep the initial app **one Python package/service**, with domain boundaries insi
 
 ### Phase 0 — Validate prerequisites (must pass before implementation assumptions)
 
-- [ ] Record exact PicoClaw version and official release/source used (`picoclaw version`), current Telegram/skills/MCP config shape.
-- [ ] Verify MCP connection via `picoclaw mcp list`, `picoclaw mcp test` (commands dependent on release).
+- [x] Record exact PicoClaw version and official release/source used (`picoclaw version`), current Telegram/skills/MCP config shape.
+- [x] Verify MCP connection via `picoclaw mcp list`, `picoclaw mcp test` (commands dependent on release).
 - [x] Probe the native PicoClaw MCP path for reliable actor/chat provenance. [The probe found a gap and recorded the adapter boundary](docs/DECISIONS.md#milestone-3--adapter-identitas-dan-konfirmasi). Local Python/SQLite work with fixtures can proceed.
 - [ ] Verify Telegram group + DM behavior, identity, media passing, and confirmation channel mechanics.
 - [ ] Verify the configured provider's key works with its selected **text** model and record the model ID and pricing (Kenari for the local test).
@@ -268,38 +268,42 @@ Keep the initial app **one Python package/service**, with domain boundaries insi
 
 ### Phase 1 — MVP Finance (implement in this order)
 
+Kotak tercentang pada Phase 1 mencakup pekerjaan implementasi yang lulus uji lokal. Uji live tercatat terpisah. [Bukti dan batas verifikasi](docs/DECISIONS.md#implementasi-phase-1).
+
 #### Milestone 1: Project skeleton and database
-- [ ] Python tooling, pinned dependencies/lockfile, configuration, lint/type-check where practical, test runner.
-- [ ] SQLite schema and migrations for users/chats/wallets/categories/transactions/items/audit/confirmations.
-- [ ] Seed two user roles and three wallets from configuration/fixtures without storing real IDs in repo.
-- [ ] Unit tests for monetary parsing, account permissions, transaction status, SQLite operations.
+- [x] Python tooling, pinned dependencies/lockfile, configuration, lint/type-check where practical, test runner.
+- [x] SQLite schema and migrations for users/chats/wallets/categories/transactions/items/audit/confirmations.
+- [x] Seed two user roles and three wallets from configuration/fixtures without storing real IDs in repo.
+- [x] Unit tests for monetary parsing, account permissions, transaction status, SQLite operations.
 
 #### Milestone 2: Finance application service
-- [ ] Prepare/confirm/cancel text transactions with explicit wallet selection and category.
-- [ ] Internal transfers with consolidated-report exclusion.
-- [ ] Idempotency, expiry, audit history, timezone-correct reports.
-- [ ] Unit and integration tests for duplicate replay, simultaneous confirm, unauthorized actors.
+- [x] Prepare/confirm/cancel text transactions with explicit wallet selection and category.
+- [x] Internal transfers with consolidated-report exclusion.
+- [x] Idempotency, expiry, audit history, timezone-correct reports.
+- [x] Unit and integration tests for duplicate replay, simultaneous confirm, unauthorized actors.
 
 #### Milestone 3: Safe PicoClaw integration
-- [ ] Build and test the trusted actor/chat adapter for MCP. Before enabling state-changing tools, verify that the correct actor and chat can confirm and that missing context, a different actor or chat, expired tokens, and replay are rejected.
-- [ ] Verify the MCP or tool adapter health check.
-- [ ] `family-finance` PicoClaw skill with no fabricated finances, explicit confirm flow.
-- [ ] Shared group and private DM smoke tests with mock users; no leakage between chat scopes.
-- [ ] Text flow from Telegram through PicoClaw into pending/confirmed SQLite transaction.
+- [x] Build and test the trusted actor/chat adapter using private stdio at Telegram ingress. Missing context, a different actor or chat, and expired tokens are rejected. Replaying a valid confirmation returns the prior result without another write.
+- [x] Verify the MCP or tool adapter health check.
+- [x] `family-finance` PicoClaw skill with no fabricated finances, explicit confirm flow.
+- [x] Shared group and private DM smoke tests with mock users; no leakage between chat scopes.
+- [x] Text flow from mocked Telegram through the real patched PicoClaw into pending/confirmed SQLite transaction.
+- [x] Repeat this flow in one authorized Telegram DM with the configured Kenari text provider.
 
 #### Milestone 4: Receipts and vision
-- [ ] Provider-neutral image extraction and structured parsing.
+- [x] Provider-neutral image extraction and structured parsing.
 - [ ] Vision provider capability test and real-device/manual smoke test once user supplies valid credentials.
-- [ ] Full receipt item storage, tax/discount/shipping handling, ambiguity warnings.
-- [ ] OCR/vision API outage fallback; safe behavior for non-image-compatible text providers.
-- [ ] Tests using synthetic or redacted receipt fixtures; no personal receipts in repo.
+- [x] Full receipt item storage, tax/discount/shipping handling, ambiguity warnings.
+- [x] OCR/vision API outage fallback; safe behavior for non-image-compatible text providers.
+- [x] Tests using synthetic or redacted receipt fixtures; no personal receipts in repo.
 
 #### Milestone 5: Corrections, backup and operational readiness
-- [ ] Authorized correction flow, revision history, replay defense.
-- [ ] Offsite encrypted backup, retention, restore drill, alerting and basic log rotation.
+- [x] Authorized correction flow, revision history, replay defense.
+- [x] Encrypted SQLite backup, retention and restore verified locally. Daily timer, journal alerts and log retention documented.
+- [ ] Verify the offsite mount, periodic restore, alert delivery and journal retention on the target.
 - [ ] Verify the selected VPS configuration, initial and renewal totals against the monthly cap, tax, bandwidth, backups, and support. Obtain explicit approval before purchase or deployment.
 - [ ] Compose or systemd deployment validated on Ubuntu; no open public finance port.
-- [ ] `README.md`, `.env.example`, `docs/RUNBOOK.md`, smoke tests.
+- [x] `README.md`, `.env.example`, `docs/RUNBOOK.md`, smoke tests.
 
 ### Phase 2 — Reminders and recurring bills (future)
 
@@ -328,17 +332,18 @@ Keep the initial app **one Python package/service**, with domain boundaries insi
 ## 11. Phase 1 acceptance criteria / definition of done
 
 - [ ] One Telegram bot works in allowed household group and authorized private DMs, with no duplicate pollers.
-- [ ] Only two allowlisted users can operate it; outsider and unlisted chats cannot read/write private financial data.
-- [ ] Each transaction shows **wallet, category, amount, items if receipt, date, and actor** before confirmation.
-- [ ] No finance transaction changes to `CONFIRMED` without the valid actor's explicit confirmation.
-- [ ] A retried Telegram update or repeated confirmation cannot double-write.
-- [ ] Supports income, expense, transfer across husband/wife/shared wallets; consolidated reporting correctly excludes internal transfers.
-- [ ] Photo receipt stores complete recognized item details after confirmation, with human review for ambiguous totals; if vision API unavailable, system fails gracefully.
-- [ ] Indonesian amount and date parsing and `Asia/Jakarta` reporting verified in tests.
-- [ ] User can query current-month expense and recent transactions by wallet and combined family scope with SQL-derived values.
-- [ ] A correction leaves an audit history; no hard-delete behavior hidden behind AI.
-- [ ] App runs reliably across process/VPS restarts; SQLite, backups, and confirmation state persist.
-- [ ] Backup/restore test succeeds; sensitive data and API keys never appear in git or normal logs.
+- [x] Only two allowlisted users can operate it; outsider and unlisted chats cannot read/write private financial data.
+- [x] Each transaction shows **wallet, category, amount, items if receipt, date, and actor** before confirmation.
+- [x] No finance transaction changes to `CONFIRMED` without the valid actor's explicit confirmation.
+- [x] A retried Telegram update or repeated confirmation cannot double-write.
+- [x] Supports income, expense, transfer across husband/wife/shared wallets; consolidated reporting correctly excludes internal transfers.
+- [x] Photo receipt stores complete recognized item details after confirmation, with human review for ambiguous totals; if vision API unavailable, system fails gracefully.
+- [x] Indonesian amount and date parsing and `Asia/Jakarta` reporting verified in tests.
+- [x] User can query current-month expense and recent transactions by wallet and combined family scope with SQL-derived values.
+- [x] A correction leaves an audit history; no hard-delete behavior hidden behind AI.
+- [x] SQLite and pending confirmation persist across a local PicoClaw process restart.
+- [ ] Verify persistence across a VPS restart on the target.
+- [x] Backup/restore test succeeds; sensitive data and API keys never appear in git or normal logs.
 - [ ] Resource measurements fit chosen VPS; no needless background services; operator docs exist.
 
 ## 12. Tests to implement

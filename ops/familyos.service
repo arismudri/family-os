@@ -1,0 +1,30 @@
+[Unit]
+Description=FamilyOS Telegram melalui PicoClaw
+Wants=network-online.target
+After=network-online.target
+OnFailure=familyos-alert@%n.service
+
+[Service]
+User=familyos
+Group=familyos
+WorkingDirectory=/opt/familyos
+EnvironmentFile=/etc/familyos/runtime.env
+Environment=PICOCLAW_CONFIG=/etc/familyos/picoclaw.json
+Environment=PICOCLAW_HOME=/var/lib/familyos/picoclaw
+Environment=HOME=/var/lib/familyos
+StateDirectory=familyos
+StateDirectoryMode=0700
+ExecStartPre=/usr/bin/python3 -m familyos health
+ExecStart=/opt/familyos/bin/picoclaw-familyos --no-color gateway
+Restart=on-failure
+RestartSec=5s
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

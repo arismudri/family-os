@@ -37,3 +37,6 @@ dist/
 
 # Status lokal Kilo
 /.kilo/agent-manager.json
+# Data runtime
+/data/
+/ops/local/
