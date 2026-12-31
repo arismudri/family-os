@@ -17,9 +17,12 @@ def build(source, output):
     ).strip():
         raise SystemExit("Gunakan checkout PicoClaw v0.3.1 yang bersih pada commit terverifikasi.")
     original = source / "pkg/channels/telegram/telegram.go"
-    hook = "return c.handleMessage(ctx, &message)"
+    hook = """bh.HandleMessage(func(ctx *th.Context, message telego.Message) error {
+		return c.handleMessage(ctx, &message)
+	}, th.AnyMessage())"""
+    polling = "UpdatesViaLongPolling(c.ctx, &telego.GetUpdatesParams{"
     code = original.read_text()
-    if code.count(hook) != 1:
+    if code.count(hook) != 1 or code.count(polling) != 1:
         raise SystemExit("Titik masuk Telegram berbeda dari versi yang diverifikasi.")
     with tempfile.TemporaryDirectory(prefix="familyos-overlay-") as directory:
         temp = Path(directory)
@@ -28,7 +31,11 @@ def build(source, output):
         telego_logger = 'telego.WithLogger(logger.NewLogger("telego"))'
         if code.count(registration) != 1 or code.count(telego_logger) != 1:
             raise SystemExit("Registrasi perintah berbeda dari versi yang diverifikasi.")
-        code = code.replace(hook, "return c.handleFamilyOS(ctx, &message)")
+        code = code.replace(hook, hook.replace("c.handleMessage", "c.handleFamilyOS") + """
+	bh.HandleCallbackQuery(func(ctx *th.Context, query telego.CallbackQuery) error {
+		return c.handleFamilyOSCallback(ctx, query)
+	})""")
+        code = code.replace(polling, polling + '\n\t\tAllowedUpdates: []string{"message", "callback_query"},')
         code = code.replace(telego_logger, "telego.WithDiscardLogger()")
         code = code.replace(registration,
                             "c.registerFunc = c.registerFamilyOSCommands\n"

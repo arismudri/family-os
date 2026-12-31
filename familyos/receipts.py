@@ -41,16 +41,25 @@ ITEM_CATEGORY_HINT = "\nKategori item: " + ", ".join(
 ) + "."
 
 
-def short_expense(text):
+def short_expense(text, *, manual=False):
+    amount = r"(?:rp\.?\s*)?[0-9](?:[0-9.,]*[0-9])?(?:\s*(?:rb|ribu|jt|juta))?"
+    verb = r"(?P<verb>jajan|belanja|beli)"
+    owner = r"(?P<owner>suami|istri|keluarga)"
+    text = text.strip()
     match = re.fullmatch(
-        r"(jajan|belanja|beli)\s+(suami|istri|keluarga)"
-        r"(?:\s+((?:rp\.?\s*)?[0-9](?:[0-9.,]*[0-9])?(?:\s*(?:rb|ribu|jt|juta))?))?[.!?]*",
-        text.strip(), re.IGNORECASE,
+        rf"{verb}\s+{owner}(?:\s+(?P<amount>{amount}))?[.!?]*", text, re.IGNORECASE,
     )
+    if match is None and manual:
+        match = re.fullmatch(
+            rf"{owner}\s+{verb}\s+(?:(?P<note>[^\r\n]{{1,500}}?)\s+)?(?P<amount>{amount})[.!?]*",
+            text, re.IGNORECASE,
+        )
     if match is None:
         return None
-    verb, owner, amount = match.groups()
-    return EXPENSE_WALLETS[owner.lower()], "FOOD" if verb.lower() == "jajan" else None, amount
+    fields = match.groupdict()
+    return {"type": "EXPENSE", "wallet": EXPENSE_WALLETS[fields["owner"].lower()],
+            "category": "FOOD" if fields["verb"].lower() == "jajan" else None,
+            "amount": fields["amount"], "note": fields.get("note")}
 
 
 def money(value, required=False):
@@ -147,7 +156,6 @@ def extract_receipt(provider, text, image):
     if expense:
         if result.get("type") not in (None, "EXPENSE"):
             raise ProviderError("RECEIPT_DIRECTION_REQUIRED")
-        wallet, category, _ = expense
-        result = result | {"type": "EXPENSE", "wallet": wallet, "from_wallet": None, "to_wallet": None,
-                           "category": category}
+        result = result | {"type": "EXPENSE", "wallet": expense["wallet"], "from_wallet": None, "to_wallet": None,
+                           "category": expense["category"]}
     return parse_receipt(result, image)

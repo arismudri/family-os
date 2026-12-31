@@ -82,8 +82,9 @@
 ## Uji live setelah persetujuan
 
 Uji dua pengguna di DM dan grup, serta pengguna luar dan grup yang tidak
-diizinkan. Siapkan transaksi teks dan foto sintetis. Coba token di chat dan
-aktor berbeda, token kedaluwarsa, dan pengulangan konfirmasi. Pastikan item dan
+diizinkan. Siapkan transaksi teks dan foto sintetis. Ketuk **Konfirmasi** di DM
+dan grup. Uji ketukan oleh akun lain di grup, tombol kedaluwarsa, dan ketukan
+berulang. Pastikan item dan
 total sesuai ringkasan, DM tersembunyi dari grup, dan satu poller terpantau.
 Restart layanan di antara prepare dan konfirmasi. Jalankan laporan bulan ini,
 cek catatan penggunaan provider, amati RAM/disk, lalu verifikasi timer dan

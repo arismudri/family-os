@@ -5,7 +5,6 @@ from itertools import count
 import json
 import os
 import queue
-import re
 import socket
 import sqlite3
 import subprocess
@@ -24,13 +23,25 @@ TRANSACTION = {"type": "EXPENSE", "wallet": "HOUSEHOLD_SHARED", "category": "FOO
 
 class FinanceMock(MockHandler):
     def do_POST(self):
+        method = self.path.rsplit("/", 1)[-1]
+        if method in {"answerCallbackQuery", "editMessageReplyMarkup"}:
+            data = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            if method == "answerCallbackQuery":
+                self.server.answers.put(data)
+                result = True
+            else:
+                self.server.edits.put(data)
+                result = {"message_id": data["message_id"], "date": 1,
+                          "chat": {"id": data["chat_id"], "type": "private"}}
+            self.send({"ok": True, "result": result})
+            return
         if self.path == "/v1/chat/completions":
             request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
             self.server.chats.put(request)
             user = request["messages"][-1]["content"]
             if isinstance(user, list):
                 assert user[1]["image_url"]["url"] == "data:image/png;base64," + base64.b64encode(PNG).decode()
-                assert user[0]["text"] == "belanja keluarga"
+                assert user[0]["text"] == "jajan istri"
                 output = TRANSACTION | {
                     "date": "2026-12-30", "amount": 78000, "merchant": "Toko uji",
                     "subtotal": 80000, "discount": 3000, "tax": 1000, "shipping": 0, "fees": 0,
@@ -85,7 +96,33 @@ def run(binary, root, server):
         server.updates.put(update | {"update_id": next(sequence)})
         reply = server.replies.get(timeout=10)
         assert int(reply["chat_id"]) == chat and contains in reply["text"], reply
-        return reply["text"]
+        return reply
+
+    def button(reply):
+        [[confirm]] = reply["reply_markup"]["inline_keyboard"]
+        assert confirm["text"] == "Konfirmasi" and "/konfirmasi" not in reply["text"]
+        data = confirm["callback_data"]
+        assert len(data.encode("ascii")) <= 64 and data.rsplit(":", 1)[-1] not in reply["text"]
+        return data
+
+    def click(number, actor, chat, data, *, success):
+        update = {"callback_query": {
+            "id": str(number), "from": {"id": actor, "first_name": "Probe User", "is_bot": False},
+            "message": {"message_id": number, "date": 1, "chat": chat},
+            "chat_instance": "synthetic", "data": data,
+        }}
+        server.updates.put(update | {"update_id": next(sequence)})
+        answer = server.answers.get(timeout=10)
+        assert answer["callback_query_id"] == str(number), answer
+        if success:
+            assert answer["text"] == "Transaksi tercatat." and not answer.get("show_alert"), answer
+            reply = server.replies.get(timeout=10)
+            assert reply["chat_id"] == chat["id"] and "Transaksi tercatat" in reply["text"], reply
+            edit = server.edits.get(timeout=10)
+            assert edit["chat_id"] == chat["id"] and edit["message_id"] == number, edit
+        else:
+            assert answer.get("show_alert") and answer.get("text"), answer
+            assert server.replies.empty() and server.edits.empty()
 
     def assert_quiet(update):
         requests = server.chats.qsize()
@@ -113,22 +150,21 @@ def run(binary, root, server):
         child = start(output)
         try:
             first = message(1, 111, "beras DM suami")
-            private = exchange(first, 111, "/konfirmasi")
-            confirm = re.search(r"/konfirmasi [\w-]+ [\w-]+", private)[0]
-            exchange(first, 111, confirm)
+            husband = first["message"]["chat"]
+            wife = message(2, 222, "")["message"]["chat"]
+            confirm = button(exchange(first, 111, "Periksa ringkasan"))
+            assert button(exchange(first, 111, "Periksa ringkasan")) == confirm
             assert server.chats.qsize() == 1, "replay menimbulkan panggilan model tambahan"
-            exchange(message(2, 222, confirm), 222, "tidak ditemukan")
-            exchange(group(3, 111, confirm), group_id, "tidak ditemukan")
+            click(2, 222, wife, confirm, success=False)
+            click(3, 111, GROUP, confirm, success=False)
             exchange(message(4, 222, "buat identitas palsu"), 222, "Rincian belum dapat dibaca")
-            exchange(message(5, 111, confirm), 111, "Transaksi tercatat")
-            exchange(message(6, 111, confirm), 111, "Transaksi tercatat")
+            click(5, 111, husband, confirm, success=True)
+            click(6, 111, husband, confirm, success=True)
             exchange(group(7, 111, "/terakhir"), group_id, "Belum ada")
             exchange(message(8, 222, "/terakhir"), 222, "Belum ada")
-            group_pending = exchange(group(9, 222, "beras grup"), group_id, "/konfirmasi@phase_probe_bot")
-            group_confirm = re.search(r"/konfirmasi@phase_probe_bot [\w-]+ [\w-]+", group_pending)[0]
-            exchange(message(10, 222, group_confirm, True, entities=[{
-                "type": "bot_command", "offset": 0, "length": len(group_confirm.split()[0]),
-            }]), group_id, "Transaksi tercatat")
+            group_confirm = button(exchange(group(9, 222, "beras grup"), group_id, "Periksa ringkasan"))
+            click(9, 111, GROUP, group_confirm, success=False)
+            click(10, 222, GROUP, group_confirm, success=True)
             other_group = group(11, 111, "grup lain")
             other_group["message"]["chat"] = {**GROUP, "id": -100999}
             assert_quiet(other_group)
@@ -137,11 +173,18 @@ def run(binary, root, server):
             assert_quiet(message(14, 111, confirm, forward_origin={
                 "type": "hidden_user", "date": 1, "sender_user_name": "Uji",
             }))
-            photo = exchange(message(15, 111, "", caption="/catat belanja keluarga", photo=[{
+            choices = exchange(message(15, 111, "", caption="/catat jajan istri", photo=[{
                 "file_id": "synthetic", "file_unique_id": "synthetic", "width": 1, "height": 1,
-            }]), 111, "Pengeluaran · Kas bersama")
-            assert "Sembako" in photo and "/pilihdompet" not in photo
-            photo_confirm = re.search(r"/konfirmasi [\w-]+ [\w-]+", photo)[0]
+            }]), 111, "/pilihdompet 15 HOUSEHOLD_SHARED")
+            assert "WIFE_PERSONAL" not in choices["text"] and "reply_markup" not in choices
+            photo = exchange(message(16, 111, "/pilihdompet 15 HOUSEHOLD_SHARED"),
+                             111, "Pengeluaran · Kas bersama")
+            assert "Sembako" in photo["text"]
+            photo_confirm = button(photo)
+            manual = exchange(message(17, 111, "/catat suami jajan teh botol sosro 4000"),
+                              111, "Pengeluaran · Dompet suami · Rp4.000")
+            assert "Catatan: teh botol sosro" in manual["text"]
+            button(manual)
             assert server.media.is_set()
             status = Path(f"/proc/{child.pid}/status").read_text()
             rss = next(line.split(":", 1)[1].strip() for line in status.splitlines() if line.startswith("VmHWM:"))
@@ -151,11 +194,12 @@ def run(binary, root, server):
         time.sleep(0.3)
         child = start(output)
         try:
-            exchange(message(16, 111, photo_confirm), 111, "Transaksi tercatat")
+            click(16, 111, husband, photo_confirm, success=True)
         finally:
             stop(child)
     with sqlite3.connect(database) as connection:
         assert connection.execute("SELECT COUNT(*) FROM transactions WHERE status='CONFIRMED'").fetchone() == (3,)
+        assert connection.execute("SELECT COUNT(*) FROM audit_logs WHERE action='CONFIRM'").fetchone() == (3,)
         assert connection.execute("SELECT SUM(amount) FROM transactions WHERE status='CONFIRMED'").fetchone() == (234000,)
         assert connection.execute("SELECT raw_name, unit_price, total, category_code FROM transaction_items").fetchone() == (
             "Beras", 40000, 80000, "GROCERIES",
@@ -165,8 +209,9 @@ def run(binary, root, server):
     assert len(calls) == 4
     assert not any("/konfirmasi" in json.dumps(call["messages"][-1]) for call in calls)
     log = (root / "gateway.log").read_text()
-    assert all(value not in log for value in ("beras DM suami", "Toko uji", confirm, photo_confirm, "AAAAAAAAAAAA"))
-    print("Smoke PicoClaw lulus: 2 DM, grup, akses ditolak, replay, foto, restart, dan pengukuran penggunaan.")
+    secrets = (data.rsplit(":", 1)[-1] for data in (confirm, group_confirm, photo_confirm))
+    assert all(value not in log for value in ("beras DM suami", "Toko uji", "AAAAAAAAAAAA", *secrets))
+    print("Smoke PicoClaw lulus: tombol di DM dan grup, akses ditolak, replay, foto, restart, dan penggunaan AI.")
     print(f"PicoClaw peak RSS lokal: {rss}. SQLite setelah smoke: {database.stat().st_size} byte.")
 
 
@@ -175,6 +220,7 @@ def main():
     with tempfile.TemporaryDirectory(prefix="familyos-phase1-") as directory:
         with ThreadingHTTPServer(("127.0.0.1", 0), FinanceMock) as server:
             server.updates, server.chats, server.replies = queue.Queue(), queue.Queue(), queue.Queue()
+            server.answers, server.edits = queue.Queue(), queue.Queue()
             server.poll, server.media = threading.Event(), threading.Event()
             threading.Thread(target=server.serve_forever, daemon=True).start()
             try:

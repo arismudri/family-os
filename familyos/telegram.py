@@ -4,7 +4,8 @@ import base64
 import binascii
 import json
 import re
-from uuid import uuid4
+from dataclasses import dataclass
+from uuid import UUID, uuid4
 
 from .finance import JAKARTA, Context, FinanceError
 from .providers import ProviderError
@@ -39,7 +40,7 @@ MEDIA_ERRORS = {
 }
 KINDS = {"EXPENSE": "Pengeluaran", "INCOME": "Pemasukan", "TRANSFER": "Transfer"}
 HELP = (
-    "Misalnya: Beli beras 78rb dari kas bersama. Lalu periksa ringkasan dan gunakan perintah konfirmasi.\n"
+    "Misalnya: Beli beras 78rb dari kas bersama. Lalu periksa ringkasan dan ketuk tombol Konfirmasi.\n"
     "/catat <JSON>, /dompet, /kategori, /bulanini [kode dompet], /terakhir [kode dompet], "
     "/batal <ID>, /edit <ID pending> <JSON>, /ubah <ID transaksi> <JSON>."
 )
@@ -102,20 +103,31 @@ def edit_data(raw):
     return data
 
 
-def pending_text(result, confirm_command):
+@dataclass(frozen=True)
+class PendingReply:
+    message: str
+    callback_data: str
+
+
+def pending_reply(result):
     if not result["token"]:
         status = result["summary"]["status"]
         states = {"CONFIRMED": "sudah tercatat", "CANCELLED": "sudah dibatalkan"}
         return f"Permintaan ini {states.get(status, 'sudah kedaluwarsa')}.\n" + description(result["summary"])
     warnings = result.get("warnings", [])
     review = "".join(f"\n• {warning}" for warning in warnings)
-    return (f"Periksa transaksi pending\n{description(result['summary'])}{review}\n"
-            f"Berlaku hingga {result['expiry']}\n{confirm_command} {result['pending_id']} {result['token']}")
+    # The compact UUID leaves room for the existing token within Telegram's 64-byte limit.
+    pending_id = result["pending_id"]
+    compact_id = base64.urlsafe_b64encode(UUID(pending_id).bytes).decode("ascii").rstrip("=")
+    return PendingReply(
+        f"Periksa ringkasan transaksi\n{description(result['summary'])}{review}\n"
+        f"ID pending: {pending_id}\nBerlaku hingga {result['expiry']}",
+        f"fc:{compact_id}:{result['token']}",
+    )
 
 
-def receipt_wallet_text(wallets, photo_message_id, confirm_command):
-    command = "/pilihdompet" + confirm_command.removeprefix("/konfirmasi")
-    options = "\n".join(f"{wallet['label']}\n{command} {photo_message_id} {wallet['code']}" for wallet in wallets)
+def receipt_wallet_text(wallets, photo_message_id, wallet_command):
+    options = "\n".join(f"{wallet['label']}\n{wallet_command} {photo_message_id} {wallet['code']}" for wallet in wallets)
     return f"Struk sudah terbaca. Pilih dompet dalam 15 menit untuk lanjut.\n\n{options}"
 
 
@@ -142,10 +154,12 @@ class Telegram:
         except (KeyError, ValueError, FinanceError):
             return self.result(correlation, "", "FORBIDDEN")
         try:
+            if "callback_data" in request:
+                return self.result(correlation, self.confirm_callback(ctx, request["callback_data"]))
             username = request.get("bot_username", "")
-            confirmation = "/konfirmasi"
+            wallet_command = "/pilihdompet"
             if chat_type != "private" and isinstance(username, str) and re.fullmatch(r"[A-Za-z0-9_]{5,32}", username):
-                confirmation += "@" + username
+                wallet_command += "@" + username
             text = request.get("text", "")
             if not isinstance(text, str) or len(text) > 4096:
                 raise ProviderError("INVALID_EXTRACTION")
@@ -153,21 +167,28 @@ class Telegram:
             if request.get("photo") is True:
                 existing = self.finance.replay_prepare(ctx)
                 if existing is not None:
-                    return self.result(correlation, pending_text(existing, confirmation))
+                    return self.result(correlation, pending_reply(existing))
                 wallets = self.finance.receipt_wallet_draft(ctx)
                 if wallets:
-                    return self.result(correlation, receipt_wallet_text(wallets, message, confirmation))
+                    return self.result(correlation, receipt_wallet_text(wallets, message, wallet_command))
                 if self.vision_provider is None:
                     raise ProviderError("VISION_NOT_CONFIGURED")
                 if "image" not in request:
                     return self.result(correlation, "", need_image=True)
                 image = base64.b64decode(request["image"], validate=True)
                 data = extract_receipt(self.vision_provider, text, image)
-                if data["type"] == "EXPENSE" and "wallet" not in data:
+                try:
+                    prepared = self.finance.prepare(ctx, data)
+                except FinanceError as error:
+                    if data["type"] != "EXPENSE" or error.code not in {"WALLET_REQUIRED", "WALLET_UNAVAILABLE"}:
+                        raise
                     wallets = self.finance.receipt_wallet_draft(ctx, data)
-                    return self.result(correlation, receipt_wallet_text(wallets, message, confirmation))
-                return self.result(correlation, pending_text(self.finance.prepare(ctx, data), confirmation))
-            return self.result(correlation, self.text(ctx, text, confirmation))
+                    choices = receipt_wallet_text(wallets, message, wallet_command)
+                    if error.code == "WALLET_UNAVAILABLE":
+                        choices = f"{error.user_message}\n{choices}"
+                    return self.result(correlation, choices)
+                return self.result(correlation, pending_reply(prepared))
+            return self.result(correlation, self.text(ctx, text))
         except FinanceError as error:
             return self.result(correlation, error.user_message, error.code)
         except (ProviderError, binascii.Error, ValueError, TypeError, RecursionError) as error:
@@ -181,42 +202,56 @@ class Telegram:
 
     @staticmethod
     def result(correlation, message, error=None, need_image=False):
-        return {"ok": error is None, "data": {"need_image": need_image},
+        data = {"need_image": need_image}
+        if isinstance(message, PendingReply):
+            data["callback_data"] = message.callback_data
+            message = message.message
+        return {"ok": error is None, "data": data,
                 "error_code": error, "user_message": message, "correlation_id": correlation}
 
-    def text(self, ctx, text, confirmation):
+    def confirm_callback(self, ctx, data):
+        match = isinstance(data, str) and re.fullmatch(r"fc:([A-Za-z0-9_-]{22}):([A-Za-z0-9_-]{32})", data)
+        if not match:
+            raise FinanceError("INVALID_TOKEN", "Tombol konfirmasi tidak valid.")
+        compact_id, token = match.groups()
+        pending_id = str(UUID(bytes=base64.urlsafe_b64decode(compact_id + "==")))
+        return self.confirm(ctx, pending_id, token)
+
+    def confirm(self, ctx, pending_id, token):
+        return "Transaksi tercatat\n" + description(self.finance.confirm(ctx, pending_id, token))
+
+    def text(self, ctx, text):
         if not text:
             return HELP
         fields = text.split(maxsplit=1)
         command = fields[0]
         args = fields[1] if len(fields) > 1 else ""
-        expense = short_expense(args if command.casefold() == "/catat" else text)
+        manual = command.casefold() == "/catat"
+        expense = short_expense(args if manual else text, manual=manual)
         if expense:
-            wallet, category, amount = expense
-            if amount is None:
+            if expense["amount"] is None:
                 return "Kirim foto struk dengan caption ini, atau tambahkan nominal dalam pesan teks."
-            data = {"type": "EXPENSE", "wallet": wallet, "category": category, "amount": amount}
-            return pending_text(self.finance.prepare(ctx, data), confirmation)
+            return pending_reply(self.finance.prepare(ctx, expense))
         if command == "/konfirmasi":
             tokens = args.split()
             if len(tokens) != 2:
-                return "Gunakan /konfirmasi <ID pending> <token> dari ringkasan."
-            return "Transaksi tercatat\n" + description(self.finance.confirm(ctx, *tokens))
+                return "Ketuk tombol Konfirmasi di bawah ringkasan transaksi."
+            return self.confirm(ctx, *tokens)
         if command == "/batal":
             self.finance.cancel(ctx, args)
             return "Transaksi pending dibatalkan."
         if command in {"/ubah", "/edit"}:
             pending, _, raw = args.partition(" ")
             edit = self.finance.prepare_correction if command == "/ubah" else self.finance.edit_pending
-            return pending_text(edit(ctx, pending, edit_data(raw)), confirmation)
+            return pending_reply(edit(ctx, pending, edit_data(raw)))
         if command == "/catat":
-            return pending_text(self.finance.prepare(ctx, untrusted_data(json.loads(args))), confirmation)
+            return pending_reply(self.finance.prepare(ctx, untrusted_data(json.loads(args))))
         if command == "/pilihdompet":
             photo_message, _, wallet = args.partition(" ")
             if not re.fullmatch(r"[0-9]{1,19}", photo_message) or not wallet.strip():
                 return "Gunakan perintah /pilihdompet dari balasan untuk foto struk."
             result = self.finance.select_receipt_wallet(ctx, int(photo_message), wallet)
-            return pending_text(result, confirmation)
+            return pending_reply(result)
         if command == "/dompet":
             return json.dumps(self.finance.wallets(ctx), ensure_ascii=False)
         if command == "/kategori":
@@ -229,7 +264,7 @@ class Telegram:
             return HELP
         existing = self.finance.replay_prepare(ctx)
         if existing is not None:
-            return pending_text(existing, confirmation)
+            return pending_reply(existing)
         if self.text_provider is None:
             return "Interpretasi teks belum dikonfigurasi. " + HELP
         catalog = {"wallets": self.finance.wallets(ctx), "categories": self.finance.categories(ctx),
@@ -239,7 +274,7 @@ class Telegram:
         intent = decision.get("intent")
         if intent == "prepare":
             data = untrusted_data(decision.get("data"))
-            return pending_text(self.finance.prepare(ctx, data), confirmation)
+            return pending_reply(self.finance.prepare(ctx, data))
         if intent in ("report", "recent"):
             scope = decision.get("wallet_scope")
             month = decision.get("month")

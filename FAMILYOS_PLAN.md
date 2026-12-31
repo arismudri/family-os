@@ -74,7 +74,7 @@ Telegram: household group + individual DMs
 
 ### Important integration pitfall: Telegram callback buttons
 
-PicoClaw may not expose all Telegram inline-keyboard/callback functionality through its agent tools. Verify the exact installed release. **Do not attach a second Telegram `getUpdates` polling consumer to the same bot token**: competing consumers can lose updates. Preferred MVP: explicit confirmation **via agent message/command with an opaque pending transaction token**, validated by FamilyOS; implement buttons only after confirming a supported single-consumer callback path. A confirmation phrase alone must be tied to the correct pending ID and Telegram actor, not accepted as a generic unrestricted tool call.
+FamilyOS handles inline keyboard callbacks at the Telegram ingress in the patched PicoClaw v0.3.1 build. The same poller receives messages and callbacks. **Do not attach a second Telegram `getUpdates` polling consumer to the same bot token**: competing consumers can lose updates. The button carries the pending transaction ID and opaque token. FamilyOS validates them against the Telegram actor and chat from the callback. The command from previously sent summaries remains valid while its token is active.
 
 ### Important integration pitfall: trust identity
 
@@ -152,7 +152,7 @@ Exact schema should be determined via migration files, FK constraints, indexes, 
 2. PicoClaw extracts intent and structured fields.
 3. FamilyOS validates actor/context, wallet, type, amount and category; creates **pending** record with expiry and idempotency identity.
 4. Bot shows structured summary including wallet and actor.
-5. Authorized user explicitly confirms using transaction ID/token (buttons only if confirmed safe in installed PicoClaw).
+5. The sender taps **Konfirmasi** under the summary in the original chat.
 6. FamilyOS commits confirmation **exactly once**, records audit log and returns a canonical receipt summary.
 7. Other group members see the summary if submitted in group; do not leak DM data to group by default.
 

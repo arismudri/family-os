@@ -174,15 +174,16 @@ class TelegramTests(unittest.TestCase):
         self.assertTrue(self.respond(request)["data"]["need_image"])
         self.vision.extract.return_value = RECEIPT | {"amount": 77000, "actor_id": 222, "command": "confirm"}
         request["image"] = base64.b64encode(PNG).decode()
-        reply = self.respond(request)["user_message"]
+        prepared = self.respond(request)
+        reply = prepared["user_message"]
         self.assertIn("Total struk berbeda", reply)
-        command = reply.splitlines()[-1]
-        identifier = command.split()[1]
+        identifier = next(line.removeprefix("ID pending: ") for line in reply.splitlines()
+                          if line.startswith("ID pending: "))
         replacement = self.respond(event(2, text=f'/edit {identifier} {{"amount":78000}}'))
         self.assertTrue(replacement["ok"], replacement)
         self.assertNotIn("Total struk berbeda", replacement["user_message"])
-        self.assertFalse(self.respond(event(3, text=command))["ok"])
-        final = self.respond(event(4, text=replacement["user_message"].splitlines()[-1]))
+        self.assertFalse(self.respond(event(3, callback_data=prepared["data"]["callback_data"]))["ok"])
+        final = self.respond(event(4, callback_data=replacement["data"]["callback_data"]))
         self.assertIn("Transaksi tercatat", final["user_message"])
         self.text.extract.assert_not_called()
         with self.db.connect() as connection:
@@ -211,14 +212,15 @@ class TelegramTests(unittest.TestCase):
         self.assertEqual(self.respond(event(2, actor=222, text=shared))["error_code"], "RECEIPT_DRAFT_NOT_FOUND")
         self.assertEqual(self.respond(event(2, chat=-100123, text=shared))["error_code"], "RECEIPT_DRAFT_NOT_FOUND")
         self.assertEqual(self.respond(event(2, text="/pilihdompet 1 WIFE_PERSONAL"))["error_code"], "WALLET_UNAVAILABLE")
-        pending = self.respond(event(3, text=shared))["user_message"]
+        prepared = self.respond(event(3, text=shared))
+        pending = prepared["user_message"]
         self.assertIn("Kas bersama", pending)
         self.assertIn("Kategori: Makan dan minum", pending)
         self.assertIn("Sembako", pending)
         self.assertIn("Pengeluaran lainnya", pending)
         self.assertEqual(self.respond(event(4, text=shared))["user_message"], pending)
-        command = pending.splitlines()[-1]
-        self.assertIn("Transaksi tercatat", self.respond(event(5, text=command))["user_message"])
+        final = self.respond(event(5, callback_data=prepared["data"]["callback_data"]))
+        self.assertIn("Transaksi tercatat", final["user_message"])
         self.assertIn("Rp78.000", self.respond(event(6, text="/terakhir HOUSEHOLD_SHARED"))["user_message"])
         self.vision.extract.assert_called_once()
         self.text.extract.assert_not_called()
@@ -245,19 +247,52 @@ class TelegramTests(unittest.TestCase):
                 photo = self.respond(event(number, actor=actor, text=caption, photo=True, image=image))
                 self.assertTrue(photo["ok"], photo)
                 self.assertIn(f"Pengeluaran · {wallet} · Rp78.000", photo["user_message"])
-                self.assertIn("/konfirmasi", photo["user_message"])
+                self.assertIn("callback_data", photo["data"])
                 self.assertNotIn("/pilihdompet", photo["user_message"])
                 self.assertEqual(self.vision.extract.call_args.args[1], expected)
-        self.assertEqual(self.respond(event(10, actor=111, text="beli istri", photo=True, image=image))["error_code"],
-                         "WALLET_UNAVAILABLE")
-        self.assertEqual(self.respond(event(11, actor=222, chat=-100123, text="jajan istri", photo=True, image=image))
-                         ["error_code"], "WALLET_UNAVAILABLE")
         self.text.extract.assert_not_called()
+
+    def test_unavailable_receipt_wallet_offers_only_permitted_choices(self):
+        image = base64.b64encode(PNG).decode()
+        for number, caption, actor, chat, own_wallet, unavailable_wallet in (
+            (10, "jajan istri", 111, 111, "HUSBAND_PERSONAL", "WIFE_PERSONAL"),
+            (11, "/catat jajan istri", 111, 111, "HUSBAND_PERSONAL", "WIFE_PERSONAL"),
+            (12, "jajan istri", 222, -100123, None, "WIFE_PERSONAL"),
+        ):
+            with self.subTest(caption=caption, chat=chat):
+                photo = event(number, actor, chat, text=caption, photo=True, image=image)
+                reply = self.respond(photo)
+                self.assertTrue(reply["ok"], reply)
+                self.assertNotIn("callback_data", reply["data"])
+                choices = reply["user_message"]
+                self.assertNotIn(unavailable_wallet, choices)
+                self.assertIn(f"/pilihdompet {number} HOUSEHOLD_SHARED", choices)
+                if own_wallet:
+                    self.assertIn(f"/pilihdompet {number} {own_wallet}", choices)
+                else:
+                    self.assertNotIn("HUSBAND_PERSONAL", choices)
+        with self.db.connect() as connection:
+            self.assertEqual(connection.execute("SELECT COUNT(*) FROM transactions").fetchone()[0], 0)
+        self.assertEqual(self.respond(event(13, text="/pilihdompet 10 WIFE_PERSONAL"))["error_code"],
+                         "WALLET_UNAVAILABLE")
+        pending = self.respond(event(14, text="/pilihdompet 10 HOUSEHOLD_SHARED"))
+        self.assertIn("Kas bersama · Rp78.000", pending["user_message"])
+        self.assertIn("callback_data", pending["data"])
+        self.assertEqual(self.vision.extract.call_count, 3)
 
     def test_short_expense_text_with_amount_prepares_without_ai(self):
         response = self.respond(event(text="/catat beli keluarga Rp12.000"))
         self.assertIn("Pengeluaran · Kas bersama · Rp12.000", response["user_message"])
-        self.assertIn("/konfirmasi", response["user_message"])
+        self.assertIn("callback_data", response["data"])
+        self.text.extract.assert_not_called()
+        self.vision.extract.assert_not_called()
+
+    def test_manual_expense_with_owner_first_and_item_prepares_without_ai(self):
+        response = self.respond(event(text="/catat suami jajan teh botol sosro 4000"))
+        self.assertIn("Pengeluaran · Dompet suami · Rp4.000", response["user_message"])
+        self.assertIn("Kategori: Makan dan minum", response["user_message"])
+        self.assertIn("Catatan: teh botol sosro", response["user_message"])
+        self.assertIn("callback_data", response["data"])
         self.text.extract.assert_not_called()
         self.vision.extract.assert_not_called()
 
@@ -265,12 +300,29 @@ class TelegramTests(unittest.TestCase):
         self.telegram.vision_provider = None
         self.assertEqual(self.respond(event(photo=True))["error_code"], "VISION_NOT_CONFIGURED")
         self.text.extract.assert_not_called()
-        self.assertIn("/konfirmasi", self.respond(event(2, text="beras"))["user_message"])
+        self.assertIn("callback_data", self.respond(event(2, text="beras"))["data"])
         self.telegram.vision_provider = self.vision
         self.vision.extract.side_effect = ProviderError("PROVIDER_UNAVAILABLE")
         self.assertEqual(self.respond(event(3, photo=True, image=base64.b64encode(PNG).decode()))["error_code"],
                          "PROVIDER_UNAVAILABLE")
         self.text.extract.assert_called_once()
+
+    def test_confirmation_button_rejects_invalid_and_expired_callbacks_without_ai(self):
+        prepared = self.respond(event(text="beli keluarga 12rb"))
+        button = prepared["data"]["callback_data"]
+        self.assertLessEqual(len(button.encode("ascii")), 64)
+        self.assertNotIn(button.rsplit(":", 1)[-1], prepared["user_message"])
+        self.assertNotIn("/konfirmasi", prepared["user_message"])
+        for invalid in ("fc:malformed", button[:-1] + ("A" if button[-1] != "A" else "B")):
+            reply = self.respond(event(2, callback_data=invalid, text="beli keluarga 12rb"))
+            self.assertEqual(reply["error_code"], "INVALID_TOKEN")
+        self.finance.clock = lambda: datetime(2026, 12, 31, tzinfo=UTC)
+        expired = self.respond(event(2, callback_data=button))
+        self.assertEqual(expired["error_code"], "TOKEN_EXPIRED")
+        self.text.extract.assert_not_called()
+        self.vision.extract.assert_not_called()
+        with self.db.connect() as connection:
+            self.assertEqual(connection.execute("SELECT status FROM transactions").fetchone()[0], "PENDING")
 
     def test_vision_http_failure_shows_status_without_provider_details(self):
         self.telegram.vision_provider = JSONProvider("https://test.invalid/v1", "mock", "test-key")
@@ -288,12 +340,15 @@ class TelegramTests(unittest.TestCase):
         with self.db.connect() as connection:
             self.assertEqual(connection.execute("SELECT COUNT(*) FROM transactions").fetchone()[0], 0)
 
-    def test_expired_confirmation_and_duplicate_do_not_requery_model(self):
+    def test_replayed_prepare_and_legacy_confirmation_do_not_requery_model(self):
         request = event(text="beras")
-        command = self.respond(request)["user_message"].splitlines()[-1]
-        self.assertEqual(self.respond(request)["user_message"].splitlines()[-1], command)
-        self.finance.clock = lambda: datetime(2026, 12, 31, tzinfo=UTC)
-        self.assertEqual(self.respond(event(2, text=command))["error_code"], "TOKEN_EXPIRED")
+        prepared = self.respond(request)
+        button = prepared["data"]["callback_data"]
+        self.assertEqual(self.respond(request)["data"]["callback_data"], button)
+        identifier = next(line.removeprefix("ID pending: ") for line in prepared["user_message"].splitlines()
+                          if line.startswith("ID pending: "))
+        token = button.rsplit(":", 1)[-1]
+        self.assertTrue(self.respond(event(2, text=f"/konfirmasi {identifier} {token}"))["ok"])
         self.assertEqual(self.respond(request)["error_code"], "SOURCE_ALREADY_PROCESSED")
         self.text.extract.assert_called_once()
 

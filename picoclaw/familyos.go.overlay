@@ -33,12 +33,15 @@ type familyOSEvent struct {
 	BotUsername string `json:"bot_username"`
 	Photo       bool   `json:"photo"`
 	Image       []byte `json:"image,omitempty"`
+	Callback    string `json:"callback_data,omitempty"`
 }
 
 type familyOSReply struct {
+	OK      bool   `json:"ok"`
 	Message string `json:"user_message"`
 	Data    struct {
-		NeedImage bool `json:"need_image"`
+		NeedImage bool   `json:"need_image"`
+		Callback  string `json:"callback_data"`
 	} `json:"data"`
 }
 
@@ -46,7 +49,6 @@ var familyOSSlots = make(chan struct{}, 4)
 
 var familyOSCommands = []commands.Definition{
 	{Name: "help", Description: "Lihat cara mencatat transaksi"},
-	{Name: "konfirmasi", Description: "Konfirmasi transaksi setelah meninjau ringkasan"},
 	{Name: "catat", Description: "Siapkan transaksi secara manual"},
 	{Name: "dompet", Description: "Lihat dompet yang tersedia"},
 	{Name: "kategori", Description: "Lihat kategori"},
@@ -75,10 +77,7 @@ func (c *TelegramChannel) handleFamilyOS(ctx context.Context, message *telego.Me
 		message.ForwardOrigin != nil || message.Chat.IsForum || message.IsAutomaticForward {
 		return nil
 	}
-	platformID := strconv.FormatInt(user.ID, 10)
-	if !c.IsAllowedSender(bus.SenderInfo{
-		Platform: "telegram", PlatformID: platformID, CanonicalID: identity.BuildCanonicalID("telegram", platformID),
-	}) {
+	if !c.familyOSAllowed(user.ID) {
 		return nil
 	}
 	text := strings.TrimSpace(message.Text)
@@ -146,17 +145,82 @@ func (c *TelegramChannel) handleFamilyOS(ctx context.Context, message *telego.Me
 		log.Print("familyos: adapter unavailable")
 		return nil
 	}
-	for _, part := range familyOSParts(reply.Message) {
-		_, err := c.bot.SendMessage(ctx, &telego.SendMessageParams{
-			ChatID: telego.ChatID{ID: message.Chat.ID}, Text: part,
-			LinkPreviewOptions: &telego.LinkPreviewOptions{IsDisabled: true},
+	c.sendFamilyOSReply(ctx, message.Chat.ID, reply)
+	return nil
+}
+
+func (c *TelegramChannel) familyOSAllowed(actorID int64) bool {
+	platformID := strconv.FormatInt(actorID, 10)
+	return c.IsAllowedSender(bus.SenderInfo{
+		Platform: "telegram", PlatformID: platformID, CanonicalID: identity.BuildCanonicalID("telegram", platformID),
+	})
+}
+
+func (c *TelegramChannel) handleFamilyOSCallback(ctx context.Context, query telego.CallbackQuery) error {
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	answer := func(text string, alert bool) {
+		if err := c.bot.AnswerCallbackQuery(ctx, &telego.AnswerCallbackQueryParams{
+			CallbackQueryID: query.ID, Text: text, ShowAlert: alert,
+		}); err != nil {
+			log.Print("familyos: Telegram callback answer failed")
+		}
+	}
+	message, accessible := query.Message.(*telego.Message)
+	if !accessible || message.Chat.IsForum || query.From.IsBot || !c.familyOSAllowed(query.From.ID) {
+		answer("Konfirmasi tidak tersedia untuk akun atau chat ini.", true)
+		return nil
+	}
+	if !strings.HasPrefix(query.Data, "fc:") || len(query.Data) > 64 {
+		answer("Tombol konfirmasi tidak valid.", true)
+		return nil
+	}
+	reply, ok := invokeFamilyOS(ctx, familyOSEvent{
+		ActorID: query.From.ID, ChatID: message.Chat.ID, ChatType: message.Chat.Type,
+		MessageID: message.MessageID, Callback: query.Data,
+	})
+	if !ok {
+		answer("Konfirmasi belum dapat diproses. Ketuk lagi untuk mencoba ulang.", true)
+		return nil
+	}
+	if !reply.OK {
+		if reply.Message == "" {
+			reply.Message = "Konfirmasi tidak tersedia untuk akun atau chat ini."
+		}
+		answer(reply.Message, true)
+		return nil
+	}
+	answer("Transaksi tercatat.", false)
+	if c.sendFamilyOSReply(ctx, message.Chat.ID, reply) {
+		// Only remove the keyboard once the chat has a durable confirmation result.
+		_, err := c.bot.EditMessageReplyMarkup(ctx, &telego.EditMessageReplyMarkupParams{
+			ChatID: telego.ChatID{ID: message.Chat.ID}, MessageID: message.MessageID,
 		})
 		if err != nil {
-			log.Print("familyos: Telegram reply failed")
-			return nil
+			log.Print("familyos: Telegram keyboard removal failed")
 		}
 	}
 	return nil
+}
+
+func (c *TelegramChannel) sendFamilyOSReply(ctx context.Context, chatID int64, reply familyOSReply) bool {
+	parts := familyOSParts(reply.Message)
+	for i, part := range parts {
+		params := &telego.SendMessageParams{
+			ChatID: telego.ChatID{ID: chatID}, Text: part,
+			LinkPreviewOptions: &telego.LinkPreviewOptions{IsDisabled: true},
+		}
+		if i == len(parts)-1 && reply.Data.Callback != "" {
+			params.ReplyMarkup = &telego.InlineKeyboardMarkup{InlineKeyboard: [][]telego.InlineKeyboardButton{{
+				{Text: "Konfirmasi", CallbackData: reply.Data.Callback},
+			}}}
+		}
+		if _, err := c.bot.SendMessage(ctx, params); err != nil {
+			log.Print("familyos: Telegram reply failed")
+			return false
+		}
+	}
+	return true
 }
 
 func invokeFamilyOS(ctx context.Context, event familyOSEvent) (familyOSReply, bool) {

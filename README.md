@@ -44,7 +44,8 @@ protokol `chat`. Untuk Kenari `muse-ember-1-1`, vision memakai penalaran
 poller per token bot. Hentikan gateway dengan `Ctrl+C`.
 
 - Kirim `Beli beras 5kg 78rb dari kas bersama` lewat DM, atau awali dengan mention
-  bot di grup. Periksa ringkasan dan kirim sendiri perintah konfirmasi yang muncul.
+  bot di grup. Periksa ringkasan dan ketuk **Konfirmasi**. Bot mencatat transaksi
+  setelah pengirimnya mengetuk tombol di chat asal.
 - Gunakan `/dompet`, `/kategori`, `/bulanini [kode dompet]`, atau
   `/terakhir [kode dompet]`. Di grup dengan Privacy Mode, tujukan perintah ke
   username bot, misalnya `/bulanini@nama_bot`.
@@ -54,15 +55,16 @@ poller per token bot. Hentikan gateway dengan `Ctrl+C`.
   seperti `jajan suami`, `/catat belanja istri`, atau `beli keluarga` cukup.
   Bot mengenali ketiganya sebagai pengeluaran dari dompet suami, dompet istri,
   atau kas bersama sesuai caption. Untuk pencatatan lewat teks saja, tambahkan
-  nominal, misalnya `beli keluarga 12rb`.
-  Jika dompet belum jelas, pilih dengan perintah
+  nominal, misalnya `beli keluarga 12rb`. Untuk menyertakan nama barang, gunakan
+  format seperti `/catat suami jajan teh botol sosro 4000`.
+  Jika dompet belum jelas atau tidak tersedia di chat tersebut, pilih dengan perintah
   `/pilihdompet` yang diberikan bot dalam 15 menit. Bot memakai hasil baca
   foto yang sama untuk menampilkan ringkasan dan meminta konfirmasi transaksi.
   IDR dipakai jika mata uang tidak tertera. Item dikategorikan saat membaca foto.
   Item yang kurang jelas masuk Pengeluaran lainnya dan laporan memakai kategori
   transaksi. Untuk memperbaiki ringkasan gunakan `/edit <ID pending> <JSON perubahan>`.
   Gunakan `/ubah <ID transaksi> <JSON perubahan>` untuk merevisi transaksi
-  yang sudah tercatat. Keduanya menampilkan token baru untuk ditinjau.
+  yang sudah tercatat. Keduanya menampilkan ringkasan baru dengan tombol **Konfirmasi**.
 - Laporan dan riwayat mengikuti izin dompet dan chat. Grup hanya menampilkan
   transaksi kas bersama dari grup tersebut. DM menampilkan dompet pribadi
   pemilik dan transaksi kas bersama yang boleh dilihat.
