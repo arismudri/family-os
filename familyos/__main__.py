@@ -72,6 +72,7 @@ def main():
     initialize = commands.add_parser("init")
     initialize.add_argument("--single-user-test", action="store_true",
                             help="Inisialisasi database uji dengan satu akun Telegram.")
+    commands.add_parser("migrate", help="Terapkan migrasi ke database yang sudah diinisialisasi.")
     commands.add_parser("health")
     commands.add_parser("telegram")
     encrypt = commands.add_parser("backup")
@@ -85,6 +86,10 @@ def main():
             args.database.parent.mkdir(parents=True, exist_ok=True)
             seed(Database(args.database), single_user=args.single_user_test)
             print("SQLite FamilyOS siap.")
+        if args.command == "migrate":
+            if not args.database.is_file():
+                raise ValueError("Inisialisasi database terlebih dahulu.")
+            Database(args.database).initialize()
         if args.command == "health":
             verify_database(args.database)
             print("SQLite FamilyOS sehat.")

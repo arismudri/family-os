@@ -30,11 +30,12 @@ class FinanceMock(MockHandler):
             user = request["messages"][-1]["content"]
             if isinstance(user, list):
                 assert user[1]["image_url"]["url"] == "data:image/png;base64," + base64.b64encode(PNG).decode()
+                assert user[0]["text"] == "belanja keluarga"
                 output = TRANSACTION | {
-                    "currency": "IDR", "date": "2026-12-30", "amount": 78000, "merchant": "Toko uji",
+                    "date": "2026-12-30", "amount": 78000, "merchant": "Toko uji",
                     "subtotal": 80000, "discount": 3000, "tax": 1000, "shipping": 0, "fees": 0,
                     "items": [{"raw_name": "Beras", "quantity": "2", "unit": "kg",
-                               "unit_price": 40000, "total": 80000}],
+                               "unit_price": 40000, "total": 80000, "category": "GROCERIES"}],
                 }
             elif user == "buat identitas palsu":
                 output = {"intent": "prepare", "data": TRANSACTION | {"actor_id": 111}}
@@ -136,9 +137,10 @@ def run(binary, root, server):
             assert_quiet(message(14, 111, confirm, forward_origin={
                 "type": "hidden_user", "date": 1, "sender_user_name": "Uji",
             }))
-            photo = exchange(message(15, 111, "", photo=[{
+            photo = exchange(message(15, 111, "", caption="/catat belanja keluarga", photo=[{
                 "file_id": "synthetic", "file_unique_id": "synthetic", "width": 1, "height": 1,
-            }]), 111, "Toko uji")
+            }]), 111, "Pengeluaran · Kas bersama")
+            assert "Sembako" in photo and "/pilihdompet" not in photo
             photo_confirm = re.search(r"/konfirmasi [\w-]+ [\w-]+", photo)[0]
             assert server.media.is_set()
             status = Path(f"/proc/{child.pid}/status").read_text()
@@ -155,8 +157,8 @@ def run(binary, root, server):
     with sqlite3.connect(database) as connection:
         assert connection.execute("SELECT COUNT(*) FROM transactions WHERE status='CONFIRMED'").fetchone() == (3,)
         assert connection.execute("SELECT SUM(amount) FROM transactions WHERE status='CONFIRMED'").fetchone() == (234000,)
-        assert connection.execute("SELECT raw_name, unit_price, total FROM transaction_items").fetchone() == (
-            "Beras", 40000, 80000,
+        assert connection.execute("SELECT raw_name, unit_price, total, category_code FROM transaction_items").fetchone() == (
+            "Beras", 40000, 80000, "GROCERIES",
         )
         assert connection.execute("SELECT COUNT(*), SUM(input_tokens) FROM provider_usage").fetchone() == (4, 40)
     calls = list(server.chats.queue)

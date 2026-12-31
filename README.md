@@ -39,8 +39,9 @@ make gateway
 
 Target ini memakai `data/telegram-single-test.sqlite3` dan meneruskan
 `AI_BASE_URL`, `AI_MODEL`, serta `AI_API_KEY` ke konfigurasi vision dengan
-protokol `chat`. Jalankan satu poller per token bot. Hentikan gateway dengan
-`Ctrl+C`.
+protokol `chat`. Untuk Kenari `muse-ember-1-1`, vision memakai penalaran
+`minimal` kecuali `VISION_REASONING_EFFORT` diisi di `.env`. Jalankan satu
+poller per token bot. Hentikan gateway dengan `Ctrl+C`.
 
 - Kirim `Beli beras 5kg 78rb dari kas bersama` lewat DM, atau awali dengan mention
   bot di grup. Periksa ringkasan dan kirim sendiri perintah konfirmasi yang muncul.
@@ -49,8 +50,17 @@ protokol `chat`. Jalankan satu poller per token bot. Hentikan gateway dengan
   username bot, misalnya `/bulanini@nama_bot`.
 - Jika AI teks belum dikonfigurasi, gunakan
   `/catat {"type":"EXPENSE","wallet":"HOUSEHOLD_SHARED","category":"FOOD","amount":"78rb"}`.
-- Kirim satu foto struk JPEG atau PNG sampai 4 MB saat vision aktif. Untuk
-  memperbaiki ringkasan gunakan `/edit <ID pending> <JSON perubahan>`.
+- Kirim satu foto struk JPEG atau PNG sampai 4 MB saat vision aktif. Caption
+  seperti `jajan suami`, `/catat belanja istri`, atau `beli keluarga` cukup.
+  Bot mengenali ketiganya sebagai pengeluaran dari dompet suami, dompet istri,
+  atau kas bersama sesuai caption. Untuk pencatatan lewat teks saja, tambahkan
+  nominal, misalnya `beli keluarga 12rb`.
+  Jika dompet belum jelas, pilih dengan perintah
+  `/pilihdompet` yang diberikan bot dalam 15 menit. Bot memakai hasil baca
+  foto yang sama untuk menampilkan ringkasan dan meminta konfirmasi transaksi.
+  IDR dipakai jika mata uang tidak tertera. Item dikategorikan saat membaca foto.
+  Item yang kurang jelas masuk Pengeluaran lainnya dan laporan memakai kategori
+  transaksi. Untuk memperbaiki ringkasan gunakan `/edit <ID pending> <JSON perubahan>`.
   Gunakan `/ubah <ID transaksi> <JSON perubahan>` untuk merevisi transaksi
   yang sudah tercatat. Keduanya menampilkan token baru untuk ditinjau.
 - Laporan dan riwayat mengikuti izin dompet dan chat. Grup hanya menampilkan

@@ -14,6 +14,8 @@
    `FAMILYOS_TELEGRAM_GROUPS`, `FAMILYOS_PYTHON=/usr/bin/python3`, dan
    `PICOCLAW_CHANNELS_TELEGRAM_TOKEN`. Inisialisasi basis data sebagai pengguna
    layanan dengan variabel konfigurasi yang sama memakai `python3 -m familyos init`.
+   Untuk database yang sudah diinisialisasi, jalankan
+   `python3 -m familyos migrate` sebagai pengguna layanan sebelum restart.
    Periksa dengan `python3 -m familyos health`. Menjalankan ulang `init`
    memperbarui allowlist grup. Penggantian ID pengguna memerlukan migrasi.
 4. Salin `picoclaw/config.example.json` ke `/etc/familyos/picoclaw.json`

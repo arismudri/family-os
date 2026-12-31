@@ -8,7 +8,7 @@ from uuid import uuid4
 
 from .finance import JAKARTA, Context, FinanceError
 from .providers import ProviderError
-from .receipts import extract_receipt
+from .receipts import EXPENSE_CATEGORIES, EXPENSE_LANGUAGE, extract_receipt, short_expense
 
 TEXT_INSTRUCTIONS = """Tafsirkan pesan bahasa Indonesia menjadi satu objek JSON.
 Untuk pencatatan buat {"intent":"prepare","data":{...}}. Kunci data yang boleh:
@@ -28,10 +28,13 @@ TEXT_FIELDS = {"type", "wallet", "from_wallet", "to_wallet", "category", "amount
 MEDIA_ERRORS = {
     "VISION_NOT_CONFIGURED": "Ekstraksi gambar belum dikonfigurasi. Kirim rincian transaksi sebagai teks.",
     "INVALID_IMAGE": "Gunakan satu foto JPEG atau PNG hingga 4 MB.",
-    "RECEIPT_CURRENCY_REQUIRED": "Mata uang struk belum jelas. Kirim ulang foto dengan keterangan IDR.",
+    "RECEIPT_CURRENCY_REQUIRED": "Struk ini memakai mata uang selain rupiah. Pencatatan hanya mendukung IDR.",
     "RECEIPT_DIRECTION_REQUIRED": "Arah transaksi belum jelas. Kirim ulang foto dengan jenis dan dompet yang digunakan.",
     "RECEIPT_DATE_REQUIRED": "Tanggal struk belum terbaca. Kirim ulang foto dengan tanggal pada keterangan.",
     "INVALID_EXTRACTION": "Rincian belum dapat dibaca. Kirim teks dengan nominal, dompet, dan kategori.",
+    "PROVIDER_TIMEOUT": "Penyedia AI terlalu lama merespons. Coba lagi atau gunakan pencatatan manual.",
+    "PROVIDER_INVALID_RESPONSE": "Respons dari penyedia AI tidak dapat dibaca. Coba lagi atau gunakan pencatatan manual.",
+    "PROVIDER_OUTPUT_TRUNCATED": "Jawaban penyedia AI terpotong karena mencapai batas output. Coba lagi atau catat lewat pesan teks.",
     "RATE_LIMITED": "Penyedia AI sedang membatasi permintaan. Coba lagi nanti atau gunakan perintah manual.",
 }
 KINDS = {"EXPENSE": "Pengeluaran", "INCOME": "Pemasukan", "TRANSFER": "Transfer"}
@@ -60,8 +63,10 @@ def description(summary):
             lines.append(f"{name}: {summary[key]}")
     for item in summary.get("items", []):
         quantity = " ".join(str(it) for it in (item.get("quantity"), item.get("unit")) if it is not None)
+        category = item.get("category")
+        category_label = f" · {EXPENSE_CATEGORIES.get(category, category)}" if category else ""
         lines.append(f"• {item['raw_name'] or item['name']} | {quantity or 'jumlah belum terbaca'} | "
-                     f"satuan {rupiah(item.get('unit_price'))} | total {rupiah(item.get('total'))}")
+                     f"satuan {rupiah(item.get('unit_price'))} | total {rupiah(item.get('total'))}{category_label}")
     receipt = summary.get("receipt")
     if receipt:
         names = {"subtotal": "Subtotal", "discount": "Diskon", "tax": "Pajak",
@@ -108,6 +113,12 @@ def pending_text(result, confirm_command):
             f"Berlaku hingga {result['expiry']}\n{confirm_command} {result['pending_id']} {result['token']}")
 
 
+def receipt_wallet_text(wallets, photo_message_id, confirm_command):
+    command = "/pilihdompet" + confirm_command.removeprefix("/konfirmasi")
+    options = "\n".join(f"{wallet['label']}\n{command} {photo_message_id} {wallet['code']}" for wallet in wallets)
+    return f"Struk sudah terbaca. Pilih dompet dalam 15 menit untuk lanjut.\n\n{options}"
+
+
 class Telegram:
     def __init__(self, finance, text_provider=None, vision_provider=None):
         self.finance = finance
@@ -143,12 +154,18 @@ class Telegram:
                 existing = self.finance.replay_prepare(ctx)
                 if existing is not None:
                     return self.result(correlation, pending_text(existing, confirmation))
+                wallets = self.finance.receipt_wallet_draft(ctx)
+                if wallets:
+                    return self.result(correlation, receipt_wallet_text(wallets, message, confirmation))
                 if self.vision_provider is None:
                     raise ProviderError("VISION_NOT_CONFIGURED")
                 if "image" not in request:
                     return self.result(correlation, "", need_image=True)
                 image = base64.b64decode(request["image"], validate=True)
                 data = extract_receipt(self.vision_provider, text, image)
+                if data["type"] == "EXPENSE" and "wallet" not in data:
+                    wallets = self.finance.receipt_wallet_draft(ctx, data)
+                    return self.result(correlation, receipt_wallet_text(wallets, message, confirmation))
                 return self.result(correlation, pending_text(self.finance.prepare(ctx, data), confirmation))
             return self.result(correlation, self.text(ctx, text, confirmation))
         except FinanceError as error:
@@ -156,6 +173,8 @@ class Telegram:
         except (ProviderError, binascii.Error, ValueError, TypeError, RecursionError) as error:
             code = str(error) if isinstance(error, ProviderError) else "INVALID_EXTRACTION"
             message = MEDIA_ERRORS.get(code, "Penyedia AI belum dapat membaca permintaan. Gunakan /catat atau coba lagi.")
+            if code == "PROVIDER_UNAVAILABLE" and request.get("photo") is True:
+                message = "Koneksi ke penyedia vision gagal. Coba kirim ulang foto atau catat lewat pesan teks."
             if isinstance(error, ProviderError) and error.http_status is not None:
                 message += f" (HTTP {error.http_status})"
             return self.result(correlation, message, code)
@@ -168,8 +187,16 @@ class Telegram:
     def text(self, ctx, text, confirmation):
         if not text:
             return HELP
-        command, _, args = text.partition(" ")
-        args = args.strip()
+        fields = text.split(maxsplit=1)
+        command = fields[0]
+        args = fields[1] if len(fields) > 1 else ""
+        expense = short_expense(args if command.casefold() == "/catat" else text)
+        if expense:
+            wallet, category, amount = expense
+            if amount is None:
+                return "Kirim foto struk dengan caption ini, atau tambahkan nominal dalam pesan teks."
+            data = {"type": "EXPENSE", "wallet": wallet, "category": category, "amount": amount}
+            return pending_text(self.finance.prepare(ctx, data), confirmation)
         if command == "/konfirmasi":
             tokens = args.split()
             if len(tokens) != 2:
@@ -184,6 +211,12 @@ class Telegram:
             return pending_text(edit(ctx, pending, edit_data(raw)), confirmation)
         if command == "/catat":
             return pending_text(self.finance.prepare(ctx, untrusted_data(json.loads(args))), confirmation)
+        if command == "/pilihdompet":
+            photo_message, _, wallet = args.partition(" ")
+            if not re.fullmatch(r"[0-9]{1,19}", photo_message) or not wallet.strip():
+                return "Gunakan perintah /pilihdompet dari balasan untuk foto struk."
+            result = self.finance.select_receipt_wallet(ctx, int(photo_message), wallet)
+            return pending_text(result, confirmation)
         if command == "/dompet":
             return json.dumps(self.finance.wallets(ctx), ensure_ascii=False)
         if command == "/kategori":
@@ -201,7 +234,8 @@ class Telegram:
             return "Interpretasi teks belum dikonfigurasi. " + HELP
         catalog = {"wallets": self.finance.wallets(ctx), "categories": self.finance.categories(ctx),
                    "jakarta_date": self.finance.clock().astimezone(JAKARTA).date().isoformat()}
-        decision = self.text_provider.extract(TEXT_INSTRUCTIONS + json.dumps(catalog, ensure_ascii=False), text)
+        instructions = TEXT_INSTRUCTIONS + EXPENSE_LANGUAGE + "\n" + json.dumps(catalog, ensure_ascii=False)
+        decision = self.text_provider.extract(instructions, text)
         intent = decision.get("intent")
         if intent == "prepare":
             data = untrusted_data(decision.get("data"))

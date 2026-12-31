@@ -20,7 +20,7 @@ TRANSACTION_KEYS = {
     "type", "wallet", "from_wallet", "to_wallet", "amount", "category", "date",
     "merchant", "note", "items", "receipt", "currency",
 }
-ITEM_KEYS = {"raw_name", "name", "quantity", "unit", "unit_price", "total", "confidence"}
+ITEM_KEYS = {"raw_name", "name", "quantity", "unit", "unit_price", "total", "confidence", "category"}
 RECEIPT_AMOUNTS = ("subtotal", "discount", "tax", "shipping", "fees")
 RECEIPT_KEYS = {*RECEIPT_AMOUNTS, "checksum", "extraction_status"}
 MONTHS = dict(zip(
@@ -152,6 +152,7 @@ def _receipt_data(data: Mapping) -> tuple[list[dict], dict | None]:
             "unit_price": _optional_amount(item.get("unit_price")),
             "total": _optional_amount(item.get("total")),
             "confidence": _decimal(item.get("confidence"), confidence=True),
+            "category": _text(item.get("category"), 100),
         })
 
     receipt = data.get("receipt")
@@ -312,6 +313,9 @@ class Finance:
         items, receipt = _receipt_data(data)
         if items and kind != "EXPENSE":
             raise FinanceError("INVALID_ITEM", "Item belanja hanya dapat disimpan sebagai pengeluaran.")
+        for item in items:
+            if item["category"] is not None:
+                item["category"] = self._category(connection, item["category"], kind)
         transaction = {
             "type": kind,
             "wallet_id": wallet["id"] if wallet is not None else None,
@@ -372,10 +376,11 @@ class Finance:
         })
         connection.executemany("""
             INSERT INTO transaction_items (
-                id, transaction_id, position, raw_name, name, quantity, unit, unit_price, total, confidence
+                id, transaction_id, position, raw_name, name, quantity, unit, unit_price, total, confidence,
+                category_code
             ) VALUES (
                 :id, :transaction_id, :position, :raw_name, :name, :quantity, :unit, :unit_price, :total,
-                :confidence
+                :confidence, :category
             )
         """, (
             {**item, "id": str(uuid4()), "transaction_id": transaction_id, "position": position}
@@ -473,6 +478,55 @@ class Finance:
             if replay is not None and replay["token"] is None:
                 raise FinanceError("SOURCE_ALREADY_PROCESSED", "Pesan ini sudah diproses. Kirim pesan baru untuk pencatatan baru.")
             return replay
+
+    def receipt_wallet_draft(self, ctx: Context, data: Mapping | None = None) -> list[dict]:
+        with self.db.connect(write=data is not None) as connection:
+            actor = self._actor(connection, ctx, write=True)
+            now = self.clock()
+            at = _stamp(now)
+            if data is not None:
+                connection.execute("""
+                    UPDATE receipt_wallet_drafts SET payload = NULL WHERE expires_at <= ? AND payload IS NOT NULL
+                """, (at,))
+                connection.execute("""
+                    INSERT INTO receipt_wallet_drafts (chat_id, message_id, actor_id, expires_at, payload)
+                    VALUES (?, ?, ?, ?, ?) ON CONFLICT(chat_id, message_id) DO NOTHING
+                """, (ctx.chat_id, ctx.message_id, actor["id"], _stamp(now + CONFIRMATION_TTL), json.dumps(data)))
+            draft = connection.execute("""
+                SELECT expires_at FROM receipt_wallet_drafts WHERE chat_id = ? AND message_id = ? AND actor_id = ?
+            """, (ctx.chat_id, ctx.message_id, actor["id"])).fetchone()
+            if draft is None:
+                return []
+            if draft["expires_at"] <= at:
+                raise FinanceError("RECEIPT_DRAFT_EXPIRED", "Waktu memilih dompet habis. Kirim ulang foto struk.")
+            wallets = self._wallet_list(connection, actor, ctx, record=True)
+            if not wallets:
+                raise FinanceError("WALLET_UNAVAILABLE", "Tidak ada dompet yang dapat dipakai dalam chat ini.")
+            return [{"code": wallet["code"], "label": wallet["label"]} for wallet in wallets]
+
+    def select_receipt_wallet(self, ctx: Context, photo_message_id: int, wallet: str) -> dict:
+        source = Context(ctx.actor_id, ctx.chat_id, ctx.chat_type, photo_message_id)
+        with self.db.connect(write=True) as connection:
+            actor = self._actor(connection, source, write=True)
+            now = self.clock()
+            at = _stamp(now)
+            draft = connection.execute("""
+                SELECT expires_at, payload FROM receipt_wallet_drafts
+                WHERE chat_id = ? AND message_id = ? AND actor_id = ?
+            """, (ctx.chat_id, photo_message_id, actor["id"])).fetchone()
+            if draft is None:
+                raise FinanceError("RECEIPT_DRAFT_NOT_FOUND", "Draf struk tidak ditemukan di chat ini.")
+            existing = self._replay_prepare(connection, source, actor, at, "PREPARE")
+            if existing is not None:
+                return existing
+            if draft["payload"] is None or draft["expires_at"] <= at:
+                raise FinanceError("RECEIPT_DRAFT_EXPIRED", "Waktu memilih dompet habis. Kirim ulang foto struk.")
+            data = json.loads(draft["payload"]) | {"wallet": wallet}
+            result = self._new_pending(connection, actor, source, data, now, request_kind="PREPARE")
+            connection.execute("""
+                UPDATE receipt_wallet_drafts SET payload = NULL WHERE chat_id = ? AND message_id = ?
+            """, (ctx.chat_id, photo_message_id))
+            return result
 
     def _owned_transaction(
         self, connection: sqlite3.Connection, actor: sqlite3.Row, ctx: Context, transaction_id: str
@@ -638,7 +692,7 @@ class Finance:
             WHERE t.id = ?
         """, (transaction_id,)).fetchone()
         items = connection.execute("""
-            SELECT raw_name, name, quantity, unit, unit_price, total, confidence
+            SELECT raw_name, name, quantity, unit, unit_price, total, confidence, category_code AS category
             FROM transaction_items WHERE transaction_id = ? ORDER BY position
         """, (transaction_id,)).fetchall()
         receipt = connection.execute("""

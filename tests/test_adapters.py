@@ -5,7 +5,7 @@ import tempfile
 import unittest
 from datetime import UTC, datetime
 from pathlib import Path
-from urllib.error import HTTPError
+from urllib.error import HTTPError, URLError
 from unittest.mock import Mock, patch
 
 from familyos.__main__ import seed
@@ -83,9 +83,51 @@ class ProviderTests(unittest.TestCase):
         with self.assertRaisesRegex(ProviderError, "INVALID_EXTRACTION"):
             extract_receipt(provider, "", PNG)
 
-    def test_receipt_missing_currency_direction_date_total_and_precision(self):
+    def test_image_timeout_is_longer_and_reported_separately(self):
+        provider = JSONProvider("https://test.invalid/v1", "mock", "fake")
+        for image, expected_timeout in ((None, 12), (PNG, 28)):
+            for failure in (TimeoutError(), URLError(TimeoutError())):
+                with self.subTest(image=bool(image), failure=type(failure)), patch(
+                    "familyos.providers.build_opener"
+                ) as opener:
+                    opener.return_value.open.side_effect = failure
+                    with self.assertRaisesRegex(ProviderError, "PROVIDER_TIMEOUT"):
+                        provider.extract("instruksi uji", "keterangan uji", image)
+                    opener.return_value.open.assert_called_once()
+                    self.assertEqual(opener.return_value.open.call_args.kwargs["timeout"], expected_timeout)
+
+    def test_invalid_http_response_is_distinct_from_connection_failure(self):
+        provider = JSONProvider("https://test.invalid/v1", "mock", "fake")
+        with patch("familyos.providers.build_opener") as opener:
+            response = opener.return_value.open.return_value.__enter__.return_value
+            response.read.return_value = b"not JSON"
+            with self.assertRaisesRegex(ProviderError, "PROVIDER_INVALID_RESPONSE"):
+                provider.extract("instruksi uji", "keterangan uji", PNG)
+            opener.return_value.open.side_effect = URLError(OSError("private upstream detail"))
+            with self.assertRaisesRegex(ProviderError, "^PROVIDER_UNAVAILABLE$"):
+                provider.extract("instruksi uji", "keterangan uji", PNG)
+
+    def test_reasoning_effort_and_truncated_output_for_both_protocols(self):
+        for protocol, reasoning, response in (
+            ("chat", {"reasoning_effort": "minimal"},
+             {"choices": [{"finish_reason": "length", "message": {"content": None}}]}),
+            ("responses", {"reasoning": {"effort": "minimal"}},
+             {"status": "incomplete", "incomplete_details": {"reason": "max_output_tokens"}, "output": []}),
+        ):
+            with self.subTest(protocol=protocol):
+                transport = Mock(return_value=response)
+                provider = JSONProvider("https://test.invalid/v1", "mock", "fake", protocol, transport,
+                                        reasoning_effort="minimal")
+                provider.observe = Mock()
+                with self.assertRaisesRegex(ProviderError, "PROVIDER_OUTPUT_TRUNCATED"):
+                    provider.extract("instruksi uji", "keterangan uji", PNG)
+                transport.assert_called_once()
+                self.assertEqual(transport.call_args.args[2] | reasoning, transport.call_args.args[2])
+                provider.observe.assert_called_once()
+
+    def test_receipt_foreign_currency_missing_fields_and_precision(self):
         provider = Mock()
-        for key, value in (("currency", None), ("type", None), ("date", None), ("amount", None),
+        for key, value in (("currency", "USD"), ("type", None), ("date", None), ("amount", None),
                            ("amount", 78000.5), ("items", [{"name": "Beras", "quantity": "1e-198"}])):
             with self.subTest(key=key, value=value), self.assertRaises(ProviderError):
                 provider.extract.return_value = RECEIPT | {key: value}
@@ -147,6 +189,77 @@ class TelegramTests(unittest.TestCase):
             self.assertEqual(connection.execute(
                 "SELECT status, amount FROM transactions ORDER BY rowid DESC LIMIT 1"
             ).fetchone()[:], ("CONFIRMED", 78000))
+
+    def test_ambiguous_caption_asks_for_wallet_without_another_vision_call(self):
+        self.vision.extract.return_value = RECEIPT | {
+            "currency": None,
+            "wallet": None,
+            "items": [RECEIPT["items"][0] | {"category": "GROCERIES"},
+                      {"raw_name": "Kantong belanja", "category": "invented"}],
+        }
+        photo = event(photo=True, text="Jajan", image=base64.b64encode(PNG).decode())
+        choices = self.respond(photo)["user_message"]
+        shared = "/pilihdompet 1 HOUSEHOLD_SHARED"
+        self.assertIn(shared, choices)
+        self.assertIn("/pilihdompet 1 HUSBAND_PERSONAL", choices)
+        self.assertNotIn("WIFE_PERSONAL", choices)
+        self.assertNotIn("/konfirmasi", choices)
+        with self.db.connect() as connection:
+            self.assertEqual(connection.execute("SELECT COUNT(*) FROM transactions").fetchone()[0], 0)
+        self.telegram = Telegram(Finance(Database(self.db.path), self.finance.clock), self.text)
+        self.assertEqual(self.respond(event(photo=True))["user_message"], choices)
+        self.assertEqual(self.respond(event(2, actor=222, text=shared))["error_code"], "RECEIPT_DRAFT_NOT_FOUND")
+        self.assertEqual(self.respond(event(2, chat=-100123, text=shared))["error_code"], "RECEIPT_DRAFT_NOT_FOUND")
+        self.assertEqual(self.respond(event(2, text="/pilihdompet 1 WIFE_PERSONAL"))["error_code"], "WALLET_UNAVAILABLE")
+        pending = self.respond(event(3, text=shared))["user_message"]
+        self.assertIn("Kas bersama", pending)
+        self.assertIn("Kategori: Makan dan minum", pending)
+        self.assertIn("Sembako", pending)
+        self.assertIn("Pengeluaran lainnya", pending)
+        self.assertEqual(self.respond(event(4, text=shared))["user_message"], pending)
+        command = pending.splitlines()[-1]
+        self.assertIn("Transaksi tercatat", self.respond(event(5, text=command))["user_message"])
+        self.assertIn("Rp78.000", self.respond(event(6, text="/terakhir HOUSEHOLD_SHARED"))["user_message"])
+        self.vision.extract.assert_called_once()
+        self.text.extract.assert_not_called()
+        with self.db.connect() as connection:
+            self.assertEqual(connection.execute("SELECT status, currency FROM transactions").fetchone()[:],
+                             ("CONFIRMED", "IDR"))
+            categories = connection.execute("SELECT category_code FROM transaction_items ORDER BY position")
+            self.assertEqual([row[0] for row in categories], ["GROCERIES", "OTHER_EXPENSE"])
+            self.assertIsNone(connection.execute("SELECT payload FROM receipt_wallet_drafts").fetchone()[0])
+
+    def test_short_captions_select_wallet_with_or_without_catat(self):
+        self.vision.extract.return_value = RECEIPT | {"type": None}
+        image = base64.b64encode(PNG).decode()
+        for number, (caption, expected, actor, wallet) in enumerate((
+            ("/catat jajan suami", "jajan suami", 111, "Dompet suami"),
+            ("/catat jajan istri", "jajan istri", 222, "Dompet istri"),
+            ("/catat belanja istri", "belanja istri", 222, "Dompet istri"),
+            ("belanja keluarga", "belanja keluarga", 222, "Kas bersama"),
+            ("Beli keluarga", "Beli keluarga", 111, "Kas bersama"),
+        ), 1):
+            with self.subTest(caption=caption):
+                no_photo = self.respond(event(number, actor=actor, text=caption))
+                self.assertIn("Kirim foto struk", no_photo["user_message"])
+                photo = self.respond(event(number, actor=actor, text=caption, photo=True, image=image))
+                self.assertTrue(photo["ok"], photo)
+                self.assertIn(f"Pengeluaran · {wallet} · Rp78.000", photo["user_message"])
+                self.assertIn("/konfirmasi", photo["user_message"])
+                self.assertNotIn("/pilihdompet", photo["user_message"])
+                self.assertEqual(self.vision.extract.call_args.args[1], expected)
+        self.assertEqual(self.respond(event(10, actor=111, text="beli istri", photo=True, image=image))["error_code"],
+                         "WALLET_UNAVAILABLE")
+        self.assertEqual(self.respond(event(11, actor=222, chat=-100123, text="jajan istri", photo=True, image=image))
+                         ["error_code"], "WALLET_UNAVAILABLE")
+        self.text.extract.assert_not_called()
+
+    def test_short_expense_text_with_amount_prepares_without_ai(self):
+        response = self.respond(event(text="/catat beli keluarga Rp12.000"))
+        self.assertIn("Pengeluaran · Kas bersama · Rp12.000", response["user_message"])
+        self.assertIn("/konfirmasi", response["user_message"])
+        self.text.extract.assert_not_called()
+        self.vision.extract.assert_not_called()
 
     def test_unavailable_vision_does_not_route_photo_to_text(self):
         self.telegram.vision_provider = None
