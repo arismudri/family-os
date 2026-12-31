@@ -156,6 +156,8 @@ class Telegram:
         except (ProviderError, binascii.Error, ValueError, TypeError, RecursionError) as error:
             code = str(error) if isinstance(error, ProviderError) else "INVALID_EXTRACTION"
             message = MEDIA_ERRORS.get(code, "Penyedia AI belum dapat membaca permintaan. Gunakan /catat atau coba lagi.")
+            if isinstance(error, ProviderError) and error.http_status is not None:
+                message += f" (HTTP {error.http_status})"
             return self.result(correlation, message, code)
 
     @staticmethod

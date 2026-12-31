@@ -5,6 +5,7 @@ import tempfile
 import unittest
 from datetime import UTC, datetime
 from pathlib import Path
+from urllib.error import HTTPError
 from unittest.mock import Mock, patch
 
 from familyos.__main__ import seed
@@ -157,6 +158,22 @@ class TelegramTests(unittest.TestCase):
         self.assertEqual(self.respond(event(3, photo=True, image=base64.b64encode(PNG).decode()))["error_code"],
                          "PROVIDER_UNAVAILABLE")
         self.text.extract.assert_called_once()
+
+    def test_vision_http_failure_shows_status_without_provider_details(self):
+        self.telegram.vision_provider = JSONProvider("https://test.invalid/v1", "mock", "test-key")
+        image = base64.b64encode(PNG).decode()
+        for status in (400, 429, 503):
+            error = HTTPError("https://test.invalid/v1/chat/completions", status, "private detail", {}, None)
+            with self.subTest(status=status), patch("familyos.providers.build_opener") as opener:
+                opener.return_value.open.side_effect = error
+                reply = self.respond(event(photo=True, image=image))
+                self.assertFalse(reply["ok"])
+                self.assertIn(f"HTTP {status}", reply["user_message"])
+                self.assertNotIn("private detail", reply["user_message"])
+                self.assertNotIn("test-key", reply["user_message"])
+        self.text.extract.assert_not_called()
+        with self.db.connect() as connection:
+            self.assertEqual(connection.execute("SELECT COUNT(*) FROM transactions").fetchone()[0], 0)
 
     def test_expired_confirmation_and_duplicate_do_not_requery_model(self):
         request = event(text="beras")

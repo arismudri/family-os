@@ -12,7 +12,9 @@ MAX_RESPONSE = 256 * 1024
 
 
 class ProviderError(Exception):
-    pass
+    def __init__(self, code, *, http_status=None):
+        super().__init__(code)
+        self.http_status = http_status
 
 
 class NoRedirect(HTTPRedirectHandler):
@@ -34,7 +36,8 @@ def post_json(url, key, payload):
         return json.loads(raw)
     except HTTPError as error:
         with error:
-            raise ProviderError("RATE_LIMITED" if error.code == 429 else "PROVIDER_UNAVAILABLE") from None
+            code = "RATE_LIMITED" if error.code == 429 else "PROVIDER_UNAVAILABLE"
+            raise ProviderError(code, http_status=error.code) from None
     except (OSError, ValueError):
         raise ProviderError("PROVIDER_UNAVAILABLE") from None
 
