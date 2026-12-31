@@ -30,6 +30,18 @@ Untuk uji DM dengan satu akun, isi satu ID di `allow_from` dan
 dan jalankan `python3 -m familyos init --single-user-test`. Inisialisasi biasa
 memerlukan dua akun.
 
+Untuk menjalankan gateway uji lokal, siapkan `.env`, `picoclaw/config.json`,
+dan biner `build/picoclaw-familyos`. Jalankan dari root repo:
+
+```sh
+make gateway
+```
+
+Target ini memakai `data/telegram-single-test.sqlite3` dan meneruskan
+`AI_BASE_URL`, `AI_MODEL`, serta `AI_API_KEY` ke konfigurasi vision dengan
+protokol `chat`. Jalankan satu poller per token bot. Hentikan gateway dengan
+`Ctrl+C`.
+
 - Kirim `Beli beras 5kg 78rb dari kas bersama` lewat DM, atau awali dengan mention
   bot di grup. Periksa ringkasan dan kirim sendiri perintah konfirmasi yang muncul.
 - Gunakan `/dompet`, `/kategori`, `/bulanini [kode dompet]`, atau
